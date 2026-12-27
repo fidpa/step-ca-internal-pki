@@ -143,12 +143,20 @@ check_time_sync() {
 
     # Method 3: ntpstat (legacy NTP)
     if command -v ntpstat >/dev/null 2>&1; then
-        if ! ntpstat >/dev/null 2>&1; then
-            log_error "NTP not synchronized (ntpstat reports unsynchronized)"
-            return 1
-        fi
-        answered=true
-        log_info "ntpstat: NTP synchronized"
+        ntpstat >/dev/null 2>&1
+        case $? in
+            0)
+                answered=true
+                log_info "ntpstat: NTP synchronized"
+                ;;
+            1)
+                log_error "NTP not synchronized (ntpstat reports unsynchronized)"
+                return 1
+                ;;
+            *)
+                log_info "ntpstat: No answer (ntpd may not be running)"
+                ;;
+        esac
     fi
 
     if [[ "$answered" == false ]]; then

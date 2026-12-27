@@ -41,6 +41,12 @@ shared_block() { sed -n '/^# --- BEGIN shared block/,/^# --- END shared block/p'
     grep -q '^TimeoutStartSec=' "$REPO/systemd/step-ca-failure-notify@.service.template"
 }
 
+@test "no unit, guide or default reloads a service with a command that fails if it is stopped" {
+    run ! grep -rnE 'SERVICE_RELOAD_CMD.*systemctl reload ' "$REPO" --include='*.md' --include='*.sh' \
+        --include='*.template' --exclude=CHANGELOG.md --exclude-dir=.claude
+    [ "$status" -eq 1 ]
+}
+
 @test "every file that the guides copy or install exists" {
     for file in renewal/renew-service-cert.sh monitoring/cert-exporter.sh monitoring/check-time-sync.sh \
         systemd/step-ca-renew.service.template systemd/step-ca-renew.timer.template \

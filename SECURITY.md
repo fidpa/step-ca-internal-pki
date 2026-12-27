@@ -88,7 +88,10 @@ could create first and thereby block every renewal.
 **What remains**: each `mv` is atomic, the three together are not. A power loss or
 `SIGKILL` between them leaves a certificate next to the wrong key. The next run of
 `renew-service-cert.sh` notices that they do not belong together and renews at once,
-whatever the days left; until then, a service that restarts cannot load the pair.
+whatever the days left; until then, a service that restarts cannot load the pair. The
+repair keeps the `.bak` files, the last complete set, and goes back to them if the reload
+fails. `SERVICE_RELOAD_CMD` has to start a stopped service, as `systemctl
+reload-or-restart` and `docker restart` do; `systemctl reload` does not.
 
 ---
 

@@ -129,6 +129,19 @@ EOF
     [ "$status" -eq 1 ]
 }
 
+@test "time sync: ntpstat without an answer (2) is not the same as unsynchronized (1)" {
+    fake_time_tools
+    fake_command ntpstat <<< $'#!/bin/bash\nexit "$FAKE_NTPSTAT"'
+    FAKE_NTP=yes FAKE_NTPSTAT=2 run "$TIME_SYNC"
+    [ "$status" -eq 0 ]
+    FAKE_NTPSTAT=2 run "$TIME_SYNC"
+    [ "$status" -eq 2 ]
+    FAKE_NTPSTAT=0 run "$TIME_SYNC"
+    [ "$status" -eq 0 ]
+    FAKE_NTP=yes FAKE_NTPSTAT=1 run "$TIME_SYNC"
+    [ "$status" -eq 1 ]
+}
+
 # --- revoke-cert.sh ------------------------------------------------------------
 
 # Stands in for docker: logs the arguments and what arrives via stdin and STEP_TOKEN

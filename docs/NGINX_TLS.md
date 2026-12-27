@@ -231,7 +231,7 @@ it fails. Set it correctly and you need neither of the two solutions below:
 
 | nginx runs | `SERVICE_RELOAD_CMD` |
 |------------|----------------------|
-| on the host | `systemctl reload nginx` (default) |
+| on the host | `systemctl reload-or-restart nginx` (default) |
 | in a container that mounts the certificate files | `docker restart <container>` |
 
 The renewal replaces the files by renaming new ones into place. A container that mounts

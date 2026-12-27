@@ -61,7 +61,7 @@ Key settings to customize:
 Environment="SERVICE_NAME=myservice"
 
 # Set reload command for your service
-Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
+Environment="SERVICE_RELOAD_CMD=systemctl reload-or-restart nginx"
 
 # Optional: Custom paths
 Environment="STEP_CA_HOME=/opt/step-ca"

@@ -174,6 +174,122 @@ EOF
     [ "$(cat "$CERT_DIR/myservice.crt" "$CERT_DIR/myservice.key" "$CERT_DIR/myservice-fullchain.crt" | sha256sum)" = "$before" ]
 }
 
+# Content of certificate, key and fullchain of "myservice"
+fingerprint() { cat "$CERT_DIR/myservice.crt" "$CERT_DIR/myservice.key" "$CERT_DIR/myservice-fullchain.crt" | sha256sum; }
+
+# Renew and die right after <file> was replaced, as in a power loss
+interrupt_after() {
+    fake_command mv <<EOF
+#!/bin/bash
+/usr/bin/mv "\$@"
+[[ "\${!#}" == */$1 ]] && kill -9 "\$PPID"
+exit 0
+EOF
+    run "$RENEW" --force
+    [ "$status" -eq 137 ]
+    run ! assert_consistent "$CERT_DIR"
+    rm "$BATS_TEST_TMPDIR/bin/mv"
+    hash -r
+}
+
+# A host whose nginx did not start at boot. Like systemd, "reload" refuses a stopped unit.
+fake_stopped_nginx() {
+    fake_command systemctl <<EOF
+#!/bin/bash
+case "\$1" in
+    reload) [[ -e "$BATS_TEST_TMPDIR/nginx-runs" ]] ;;
+    reload-or-restart) touch "$BATS_TEST_TMPDIR/nginx-runs" ;;
+    *) exit 1 ;;
+esac
+EOF
+}
+
+@test "renewal: after a power loss between the renames, the repair starts the stopped nginx" {
+    issue_cert 90
+    interrupt_after myservice.crt
+    fake_stopped_nginx
+    unit_cmd=$(sed -n 's/^Environment="SERVICE_RELOAD_CMD=\(.*\)"$/\1/p' "$REPO/systemd/step-ca-renew.service.template")
+    [ -n "$unit_cmd" ]
+    # The default of the script, then the command of the unit template
+    env -u SERVICE_RELOAD_CMD "$RENEW"
+    [ -e "$BATS_TEST_TMPDIR/nginx-runs" ]
+    assert_consistent "$CERT_DIR"
+    rm "$BATS_TEST_TMPDIR/nginx-runs"
+    SERVICE_RELOAD_CMD="$unit_cmd" "$RENEW" --force
+    [ -e "$BATS_TEST_TMPDIR/nginx-runs" ]
+}
+
+@test "renewal: the repair keeps the last complete backup and a failing reload returns to it" {
+    for file in myservice.crt myservice.key; do
+        rm -f "$CERT_DIR"/*
+        issue_cert 90
+        before=$(fingerprint)
+        interrupt_after "$file"
+        SERVICE_RELOAD_CMD=false run "$RENEW"
+        [ "$status" -eq 1 ]
+        [ "$(fingerprint)" = "$before" ]
+    done
+}
+
+@test "renewal: a failing rename during the repair returns to the last complete backup" {
+    issue_cert 90
+    before=$(fingerprint)
+    interrupt_after myservice.key
+    fake_command mv <<'EOF'
+#!/bin/bash
+[[ "${*: -2:1}" == *myservice.key.new ]] && exit 1
+exec /usr/bin/mv "$@"
+EOF
+    run "$RENEW"
+    [ "$status" -eq 1 ]
+    [ "$(fingerprint)" = "$before" ]
+}
+
+@test "template: issuing again after an interrupted renewal keeps the backup and the new SANs" {
+    issue_cert 90
+    before=$(fingerprint)
+    # A .san.bak older than the certificate backup must not come back
+    echo "DNS.1 = outdated.internal" > "$CERT_DIR/myservice.san.bak"
+    san=$(cat "$CERT_DIR/myservice.san")
+    interrupt_after myservice.crt
+    fake_command mv <<'EOF'
+#!/bin/bash
+[[ "${*: -2:1}" == *myservice.ext.new ]] && exit 1
+exec /usr/bin/mv "$@"
+EOF
+    run bash "$BATS_TEST_TMPDIR/request.sh"
+    [ "$status" -eq 1 ]
+    [ "$(fingerprint)" = "$before" ]
+    [ "$(cat "$CERT_DIR/myservice.san")" = "$san" ]
+}
+
+@test "renewal: without a complete previous set, the new one survives a failing reload" {
+    issue_cert 90
+    : > "$CERT_DIR/myservice.crt"
+    SERVICE_RELOAD_CMD=false run "$RENEW"
+    [ "$status" -eq 1 ]
+    assert_consistent "$CERT_DIR"
+    [[ "$output" == *"the new one stays in place"* ]]
+}
+
+@test "renewal and template: a deployment that cannot be undone is reported as such" {
+    issue_cert 20
+    # After the first rename nothing works any more, as on a file system gone read-only
+    fake_command mv <<EOF
+#!/bin/bash
+[[ ! -e $BATS_TEST_TMPDIR/readonly ]] || exit 1
+/usr/bin/mv "\$@" || exit
+[[ "\${!#}" != */myservice.crt ]] || touch $BATS_TEST_TMPDIR/readonly
+EOF
+    for script in "$RENEW" "$BATS_TEST_TMPDIR/request.sh"; do
+        rm -f "$BATS_TEST_TMPDIR/readonly"
+        run bash "$script"
+        [ "$status" -eq 1 ]
+        [[ "$output" != *"in place"* ]]
+        [[ "$output" == *"could not be undone"* ]]
+    done
+}
+
 @test "renewal: an empty certificate file is replaced" {
     issue_cert 90
     : > "$CERT_DIR/myservice.crt"

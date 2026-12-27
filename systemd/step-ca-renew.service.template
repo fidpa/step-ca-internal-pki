@@ -12,7 +12,7 @@ Type=oneshot
 
 # CONFIGURE THESE ENVIRONMENT VARIABLES:
 Environment="SERVICE_NAME=myservice"
-Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
+Environment="SERVICE_RELOAD_CMD=systemctl reload-or-restart nginx"
 
 # Optional overrides:
 # Environment="STEP_CA_HOME=/opt/step-ca"

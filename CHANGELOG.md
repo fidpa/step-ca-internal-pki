@@ -14,6 +14,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Grafana dashboard templates for certificate expiry visualization
 - mTLS examples for service-to-service authentication
 
+## [1.4.1] - 2026-12-27: An interrupted renewal repairs itself even if nginx is down
+
+v1.4.0 taught the renewal script to notice a deployment that was cut short. Bringing it to a
+second installation showed cases in which that repair failed, or cost the last working backup.
+
+### Upgrade notes
+
+- **Replace `/usr/local/bin/renew-service-cert.sh`** and your copies of
+  `cert-request-template.sh` and `check-time-sync.sh`.
+- **Edit your renewal units**: where they say
+  `SERVICE_RELOAD_CMD=systemctl reload nginx`, change it to
+  `systemctl reload-or-restart nginx` and run `systemctl daemon-reload`. The value in the
+  unit takes precedence over the new default of the script. `docker restart <container>`
+  stays as it is.
+- `reload-or-restart` also starts an nginx that you stopped on purpose. Set `reload` again
+  if you do not want that.
+
+### Fixed
+
+- **nginx comes back after a power loss in the middle of a deployment.** Certificate and key
+  do not match then, so nginx does not start at boot. The next run issued a new pair, but
+  `systemctl reload` fails on a stopped service, and the rollback put the broken pair back.
+  Script default, unit template and guides now use `systemctl reload-or-restart nginx`.
+- **The repair keeps the last complete backup.** It copied the broken files over the `.bak`
+  files, which were the only working set left. A failed reload or a failed rename now goes
+  back to that set. If neither the files in place nor the backups are complete, the new
+  certificate stays, also after a failed reload.
+- **A deployment that stops halfway and cannot be undone is reported as such.** Renewal
+  script and request template said that the previous files stay in place even if putting
+  them back had failed.
+- **`check-time-sync.sh` treats `ntpstat` without an answer as unknown.** Exit code 2 of
+  `ntpstat` means that it could not reach the time service. The check reported "not
+  synchronized", even if `timedatectl` or `chronyc` had confirmed the opposite.
+
+### Known Limitations
+
+- **step-ca 0.29.0 does not write the revocation reason into its CRL.** The CA logs the
+  reason code that `revoke-cert.sh` passes on, the CRL lists only serial number and date.
+  `revocation/README.md` says so now.
+
 ## [1.4.0] - 2026-12-27: Renewal works under the shipped systemd unit and a test suite covers the scripts
 
 ### Upgrade notes
@@ -749,7 +789,8 @@ the missing tags retroactively - a tag push triggers .github/workflows/release.y
 and would publish a release for a version that never shipped.
 -->
 
-[Unreleased]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.9...v1.4.0
 [1.3.9]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.8...v1.3.9
 [1.3.8]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.7...v1.3.8

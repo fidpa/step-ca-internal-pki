@@ -42,7 +42,7 @@ sudo SERVICE_NAME=myservice ./renew-service-cert.sh --force
 | `SERVICE_NAME` | `service` | Service identifier |
 | `RENEWAL_THRESHOLD` | `30` | Days before expiry to renew. A whole number without unit |
 | `CERT_VALIDITY_DAYS` | lifetime of the current certificate | Lifetime of the new certificate in days |
-| `SERVICE_RELOAD_CMD` | `systemctl reload nginx` | Command to reload service |
+| `SERVICE_RELOAD_CMD` | `systemctl reload-or-restart nginx` | Command to reload service |
 | `SERVICE_RELOAD_TIMEOUT` | `120` | Seconds before a hanging reload counts as failed |
 
 ## Workflow
@@ -56,7 +56,14 @@ sudo SERVICE_NAME=myservice ./renew-service-cert.sh --force
 7. **Reload**: `SERVICE_RELOAD_CMD` executes to apply the new certificate (rollback on failure or timeout)
 
 The script exits with 0 if it renewed or nothing was due, and with 1 on any failure. After
-a failure the previous certificate is in place.
+a failure the previous certificate is in place. There are two exceptions, and the log names
+them: no complete previous set existed, then the new certificate stays, or the file system
+refused to put the old files back.
+
+**Interrupted deployment**: if a power loss leaves certificate and key that do not match, the
+`.bak` files are the last complete set. The next run keeps them, issues a new certificate and
+returns to them if the reload fails. nginx does not start with such a pair, so the reload
+command has to start a stopped service: `systemctl reload-or-restart`, not `systemctl reload`.
 
 **Service in a container**: use `SERVICE_RELOAD_CMD=docker restart <container>`. A container
 that mounts the certificate files one by one keeps the old ones until it is restarted;

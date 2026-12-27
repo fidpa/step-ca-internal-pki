@@ -496,7 +496,7 @@ Edit `/etc/systemd/system/step-ca-renew-myservice.service`:
 ```ini
 [Service]
 Environment="SERVICE_NAME=myservice"
-Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
+Environment="SERVICE_RELOAD_CMD=systemctl reload-or-restart nginx"
 ExecStart=/usr/local/bin/renew-service-cert.sh
 ```
 

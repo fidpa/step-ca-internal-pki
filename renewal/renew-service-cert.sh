@@ -18,7 +18,7 @@
 #   RENEWAL_THRESHOLD      - Days before expiry to renew, whole number (default: 30)
 #   CERT_VALIDITY_DAYS     - Lifetime of the new certificate in days
 #                            (default: same lifetime as the current certificate)
-#   SERVICE_RELOAD_CMD     - Command to reload service (default: systemctl reload nginx)
+#   SERVICE_RELOAD_CMD     - Command to reload service (default: systemctl reload-or-restart nginx)
 #   SERVICE_RELOAD_TIMEOUT - Seconds before a hanging reload counts as failed (default: 120)
 #
 # Files per service in STEP_CA_CERT_DIR:
@@ -28,7 +28,7 @@
 #
 # Exit codes:
 #   0 - Renewed, or no renewal needed
-#   1 - Failed; the previous certificate is still in place
+#   1 - Failed; the previous certificate is in place unless the log says otherwise
 #
 # Example systemd timer setup:
 #   OnCalendar=daily
@@ -62,12 +62,12 @@ ENVIRONMENT VARIABLES:
     RENEWAL_THRESHOLD      Days before expiry to renew, whole number (default: 30)
     CERT_VALIDITY_DAYS     Lifetime of the new certificate in days
                            (default: same lifetime as the current certificate)
-    SERVICE_RELOAD_CMD     Command to reload service (default: systemctl reload nginx)
+    SERVICE_RELOAD_CMD     Command to reload service (default: systemctl reload-or-restart nginx)
     SERVICE_RELOAD_TIMEOUT Seconds before a hanging reload counts as failed (default: 120)
 
 EXIT CODES:
     0    Renewed, or no renewal needed
-    1    Failed; the previous certificate is still in place
+    1    Failed; the previous certificate is in place unless the log says otherwise
 
 REQUIREMENTS:
     - openssl
@@ -129,7 +129,9 @@ readonly STEP_CA_CERT_DIR="${STEP_CA_CERT_DIR:-/etc/ssl/step-ca}"
 readonly STEP_CA_PASSWORD_FILE="${STEP_CA_PASSWORD_FILE:-${STEP_CA_HOME}/secrets/password}"
 readonly SERVICE_NAME="${SERVICE_NAME:-service}"
 readonly RENEWAL_THRESHOLD="${RENEWAL_THRESHOLD:-30}"
-readonly SERVICE_RELOAD_CMD="${SERVICE_RELOAD_CMD:-systemctl reload nginx}"
+# Not "reload": it fails on a stopped service. After a power loss between the renames of a
+# deployment, nginx does not start at boot because certificate and key do not match.
+readonly SERVICE_RELOAD_CMD="${SERVICE_RELOAD_CMD:-systemctl reload-or-restart nginx}"
 readonly SERVICE_RELOAD_TIMEOUT="${SERVICE_RELOAD_TIMEOUT:-120}"
 CERT_VALIDITY_DAYS="${CERT_VALIDITY_DAYS:-}"
 
@@ -181,8 +183,40 @@ extendedKeyUsage = serverAuth, clientAuth
 EOFEXT
 }
 
-# Targets of which a backup was taken in this run
+# Targets that have a <target>.bak to go back to
 declare -A BACKED_UP=()
+# Targets whose existing .bak is that way back and must not be replaced
+declare -A KEEP_BACKUP=()
+
+# True if certificate, key and fullchain belong together. They do not after a power
+# loss or SIGKILL between the renames of a deployment.
+deployed_files_match() {
+    local cert="$1" key="$2" fullchain="$3"
+    local cert_pubkey key_pubkey cert_id fullchain_id
+
+    cert_pubkey=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null) || return 1
+    key_pubkey=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || return 1
+    cert_id=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    fullchain_id=$(openssl x509 -in "$fullchain" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    [[ "$cert_pubkey" == "$key_pubkey" && "$cert_id" == "$fullchain_id" ]]
+}
+
+# Usage: choose_rollback <certificate> <key> <fullchain>, before deploy_files.
+# After an interrupted deployment the .bak files are the last complete set. Backing up
+# the broken one over them would leave no working certificate to go back to.
+# Returns 1 if there is no complete set at all.
+choose_rollback() {
+    local target
+
+    deployed_files_match "$1" "$2" "$3" && return 0
+    if deployed_files_match "$1.bak" "$2.bak" "$3.bak"; then
+        for target in "$@"; do
+            KEEP_BACKUP["$target"]=1
+        done
+    else
+        return 1
+    fi
+}
 
 # Copy a file next to its target as <target>.new and compare the content: cp can
 # leave a truncated file behind on a full disk. An existing target passes on its
@@ -205,6 +239,10 @@ stage_file() {
 backup_file() {
     local target="$1"
 
+    if [[ -n "${KEEP_BACKUP[$target]:-}" ]]; then
+        BACKED_UP["$target"]=1
+        return 0
+    fi
     [[ -e "$target" ]] || return 0
     cp -p "$target" "${target}.bak.new" || return 1
     cmp -s "$target" "${target}.bak.new" || return 1
@@ -230,9 +268,12 @@ restore_files() {
 # Nothing is replaced until every new file and every backup is complete on disk.
 # rename(2) is atomic per file, not for the group: if one rename fails, the files
 # already replaced are put back. Signals are ignored for the renames.
+#
+# Returns 0 deployed, 1 failed and the previous files are in place, 2 failed halfway
+# and could not be undone: new and old files may be mixed.
 deploy_files() {
     local -a targets=() replaced=()
-    local target
+    local target rc
 
     while [[ $# -ge 3 ]]; do
         stage_file "$1" "$2" "$3" || return 1
@@ -247,9 +288,12 @@ deploy_files() {
     trap '' HUP INT TERM
     for target in "${targets[@]}"; do
         if ! mv -f "${target}.new" "$target"; then
-            [[ ${#replaced[@]} -eq 0 ]] || restore_files "${replaced[@]}"
+            # A kept backup is a complete set only if all of its files are put back
+            [[ ${#KEEP_BACKUP[@]} -eq 0 ]] || replaced=("${targets[@]}")
+            rc=1
+            restore_files "${replaced[@]}" || rc=2
             trap - HUP INT TERM
-            return 1
+            return "$rc"
         fi
         replaced+=("$target")
     done
@@ -303,18 +347,6 @@ if [[ ! -f "$ROOT_CA" ]]; then
     exit 1
 fi
 
-# True if certificate, key and fullchain belong together. They do not after a power
-# loss or SIGKILL between the three renames of a deployment.
-deployed_files_match() {
-    local cert_pubkey key_pubkey cert_id fullchain_id
-
-    cert_pubkey=$(openssl x509 -in "$CERT_PATH" -noout -pubkey 2>/dev/null) || return 1
-    key_pubkey=$(openssl pkey -in "$KEY_PATH" -passin pass: -pubout 2>/dev/null) || return 1
-    cert_id=$(openssl x509 -in "$CERT_PATH" -noout -fingerprint -sha256 2>/dev/null) || return 1
-    fullchain_id=$(openssl x509 -in "$FULLCHAIN_PATH" -noout -fingerprint -sha256 2>/dev/null) || return 1
-    [[ "$cert_pubkey" == "$key_pubkey" && "$cert_id" == "$fullchain_id" ]]
-}
-
 # Decide whether to renew
 RENEWAL_REASON=""
 DAYS_LEFT=0
@@ -328,7 +360,7 @@ if CERT_DATES=$(openssl x509 -in "$CERT_PATH" -noout -startdate -enddate 2>/dev/
 
     if [[ $DAYS_LEFT -lt $RENEWAL_THRESHOLD ]]; then
         RENEWAL_REASON="fewer than $RENEWAL_THRESHOLD days left"
-    elif ! deployed_files_match; then
+    elif ! deployed_files_match "$CERT_PATH" "$KEY_PATH" "$FULLCHAIN_PATH"; then
         RENEWAL_REASON="certificate, key and fullchain do not belong together (interrupted deployment?)"
     fi
 else
@@ -487,11 +519,18 @@ fi
 
 log_info "Certificate verified (valid for $CERT_VALIDITY_DAYS days), deploying..."
 
-if ! deploy_files \
+ROLLBACK_POSSIBLE=true
+choose_rollback "$CERT_PATH" "$KEY_PATH" "$FULLCHAIN_PATH" || ROLLBACK_POSSIBLE=false
+deploy_files \
     "$TMPDIR/renewal.crt" "$CERT_PATH" 644 \
     "$TMPDIR/key.pem" "$KEY_PATH" 600 \
-    "$TMPDIR/renewal-fullchain.crt" "$FULLCHAIN_PATH" 644; then
-    log_error "Deployment failed (disk full?) - the previous certificate stays in place"
+    "$TMPDIR/renewal-fullchain.crt" "$FULLCHAIN_PATH" 644
+DEPLOY_RC=$?
+if [[ $DEPLOY_RC -eq 2 ]]; then
+    log_error "Deployment failed halfway and could not be undone - check the .bak files in $STEP_CA_CERT_DIR"
+    exit 1
+elif [[ $DEPLOY_RC -ne 0 ]]; then
+    log_error "Deployment failed (disk full?) - the previous files stay in place"
     exit 1
 fi
 exec 200<&-
@@ -500,7 +539,7 @@ log_info "Certificate deployment successful"
 # Reload service
 # SECURITY NOTE: SERVICE_RELOAD_CMD is admin-configured via environment variable.
 # Do NOT use user-provided input here. Running it in a shell is safe when configured
-# by trusted admins only (e.g., SERVICE_RELOAD_CMD="systemctl reload nginx").
+# by trusted admins only (e.g., SERVICE_RELOAD_CMD="systemctl reload-or-restart nginx").
 export SERVICE_NAME CERT_PATH KEY_PATH FULLCHAIN_PATH
 reload_service() {
     timeout --kill-after=10 "$SERVICE_RELOAD_TIMEOUT" bash -c "$SERVICE_RELOAD_CMD"
@@ -510,10 +549,15 @@ reload_service
 RELOAD_RC=$?
 if [[ $RELOAD_RC -ne 0 ]]; then
     if [[ $RELOAD_RC -eq 124 || $RELOAD_RC -eq 137 ]]; then
-        log_error "Service reload timed out after ${SERVICE_RELOAD_TIMEOUT}s, rolling back..."
+        log_error "Service reload timed out after ${SERVICE_RELOAD_TIMEOUT}s"
     else
-        log_error "Service reload failed (exit code $RELOAD_RC), rolling back..."
+        log_error "Service reload failed (exit code $RELOAD_RC)"
     fi
+    if [[ "$ROLLBACK_POSSIBLE" == false ]]; then
+        log_error "No complete previous certificate to go back to - the new one stays in place"
+        exit 1
+    fi
+    log_info "Rolling back..."
     if ! restore_files "$CERT_PATH" "$KEY_PATH" "$FULLCHAIN_PATH"; then
         log_error "Rollback incomplete - check the .bak files in $STEP_CA_CERT_DIR"
         exit 1

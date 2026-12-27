@@ -283,7 +283,7 @@ Environment="SERVICE_NAME=myservice"
 # Option A, nginx in a container:
 Environment="SERVICE_RELOAD_CMD=docker restart myservice-nginx"
 # Option B, nginx on the host:
-# Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
+# Environment="SERVICE_RELOAD_CMD=systemctl reload-or-restart nginx"
 ```
 
 A container has to restart: it mounts the certificate files one by one, and after a

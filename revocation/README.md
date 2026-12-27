@@ -57,7 +57,8 @@ with 0 only if the CA has confirmed the revocation.
 
 ## Revocation Reasons (RFC 5280)
 
-Passed on to the CA as reason code.
+Passed on to the CA as reason code. step-ca 0.29.0 records it in its log only: the CRL lists
+serial number and date, so clients do not learn the reason.
 
 | Reason | Use Case |
 |--------|----------|

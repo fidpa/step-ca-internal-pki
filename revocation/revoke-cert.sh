@@ -252,7 +252,8 @@ revoke_certificate() {
 
     log_info "Revoking certificate: Serial=$serial, Reason=$reason"
 
-    # --reason is free text for the log, --reasonCode is the RFC 5280 code
+    # --reason is free text for the log, --reasonCode is the RFC 5280 code. step-ca 0.29.0
+    # logs both and lists neither in the CRL.
     local -a ca=(--ca-url "$STEP_CA_CA_URL" --root "/home/step/certs/root_ca.crt")
     local -a revoke=(step ca revoke "$serial" --reason "$reason" --reasonCode "$reason" "${ca[@]}")
 

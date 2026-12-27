@@ -447,7 +447,7 @@ ssl_certificate_key /etc/ssl/step-ca/service.key;
 systemctl cat step-ca-renew-myservice.service | grep SERVICE_RELOAD_CMD
 
 # Should be:
-Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
+Environment="SERVICE_RELOAD_CMD=systemctl reload-or-restart nginx"
 
 # Manual reload
 systemctl reload nginx

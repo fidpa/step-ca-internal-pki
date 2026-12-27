@@ -131,8 +131,40 @@ extendedKeyUsage = serverAuth, clientAuth
 EOFEXT
 }
 
-# Targets of which a backup was taken in this run
+# Targets that have a <target>.bak to go back to
 declare -A BACKED_UP=()
+# Targets whose existing .bak is that way back and must not be replaced
+declare -A KEEP_BACKUP=()
+
+# True if certificate, key and fullchain belong together. They do not after a power
+# loss or SIGKILL between the renames of a deployment.
+deployed_files_match() {
+    local cert="$1" key="$2" fullchain="$3"
+    local cert_pubkey key_pubkey cert_id fullchain_id
+
+    cert_pubkey=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null) || return 1
+    key_pubkey=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) || return 1
+    cert_id=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    fullchain_id=$(openssl x509 -in "$fullchain" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    [[ "$cert_pubkey" == "$key_pubkey" && "$cert_id" == "$fullchain_id" ]]
+}
+
+# Usage: choose_rollback <certificate> <key> <fullchain>, before deploy_files.
+# After an interrupted deployment the .bak files are the last complete set. Backing up
+# the broken one over them would leave no working certificate to go back to.
+# Returns 1 if there is no complete set at all.
+choose_rollback() {
+    local target
+
+    deployed_files_match "$1" "$2" "$3" && return 0
+    if deployed_files_match "$1.bak" "$2.bak" "$3.bak"; then
+        for target in "$@"; do
+            KEEP_BACKUP["$target"]=1
+        done
+    else
+        return 1
+    fi
+}
 
 # Copy a file next to its target as <target>.new and compare the content: cp can
 # leave a truncated file behind on a full disk. An existing target passes on its
@@ -155,6 +187,10 @@ stage_file() {
 backup_file() {
     local target="$1"
 
+    if [[ -n "${KEEP_BACKUP[$target]:-}" ]]; then
+        BACKED_UP["$target"]=1
+        return 0
+    fi
     [[ -e "$target" ]] || return 0
     cp -p "$target" "${target}.bak.new" || return 1
     cmp -s "$target" "${target}.bak.new" || return 1
@@ -180,9 +216,12 @@ restore_files() {
 # Nothing is replaced until every new file and every backup is complete on disk.
 # rename(2) is atomic per file, not for the group: if one rename fails, the files
 # already replaced are put back. Signals are ignored for the renames.
+#
+# Returns 0 deployed, 1 failed and the previous files are in place, 2 failed halfway
+# and could not be undone: new and old files may be mixed.
 deploy_files() {
     local -a targets=() replaced=()
-    local target
+    local target rc
 
     while [[ $# -ge 3 ]]; do
         stage_file "$1" "$2" "$3" || return 1
@@ -197,9 +236,12 @@ deploy_files() {
     trap '' HUP INT TERM
     for target in "${targets[@]}"; do
         if ! mv -f "${target}.new" "$target"; then
-            [[ ${#replaced[@]} -eq 0 ]] || restore_files "${replaced[@]}"
+            # A kept backup is a complete set only if all of its files are put back
+            [[ ${#KEEP_BACKUP[@]} -eq 0 ]] || replaced=("${targets[@]}")
+            rc=1
+            restore_files "${replaced[@]}" || rc=2
             trap - HUP INT TERM
-            return 1
+            return "$rc"
         fi
         replaced+=("$target")
     done
@@ -367,12 +409,18 @@ fi
 
 # The .san and .ext files are required for auto-renewal
 log "Deploying certificate..."
-if ! deploy_files \
+choose_rollback "${TARGET_BASE}.crt" "${TARGET_BASE}.key" "${TARGET_BASE}-fullchain.crt"
+deploy_files \
     "$TMPDIR/cert.pem" "${TARGET_BASE}.crt" 644 \
     "$TMPDIR/key.pem" "${TARGET_BASE}.key" 600 \
     "$TMPDIR/fullchain.pem" "${TARGET_BASE}-fullchain.crt" 644 \
     "$TMPDIR/service.san" "${TARGET_BASE}.san" 644 \
-    "$TMPDIR/service.ext" "${TARGET_BASE}.ext" 644; then
+    "$TMPDIR/service.ext" "${TARGET_BASE}.ext" 644
+DEPLOY_RC=$?
+if [[ $DEPLOY_RC -eq 2 ]]; then
+    error "Deployment failed halfway and could not be undone - check the .bak files in $STEP_CA_CERT_DIR"
+    exit 1
+elif [[ $DEPLOY_RC -ne 0 ]]; then
     error "Deployment failed (disk full?) - existing files stay in place"
     exit 1
 fi
