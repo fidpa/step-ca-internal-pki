@@ -1,0 +1,43 @@
+# step-ca Failure Notification (template)
+#
+# Triggered via OnFailure= in the renewal, time check and exporter units - fires
+# only when one of them fails. No timer, no enable needed: systemd activates it on
+# demand. The part after the @ is the unit that failed.
+#
+# Why: renewals run unattended (typically at night). Without an active
+# notification, a silently failing renewal stays invisible until the
+# certificate expires ~30 days later.
+#
+# Install:
+#   1. Replace ExecStart with your notification command (webhook, mail, ntfy, ...)
+#   2. sudo cp step-ca-failure-notify@.service.template \
+#        /etc/systemd/system/step-ca-failure-notify@.service
+#   3. sudo systemctl daemon-reload
+#   4. Test once: sudo systemctl start step-ca-failure-notify@test.service
+#
+# Until step 1 is done, the notification itself fails and names the failed unit in
+# the journal and in `systemctl --failed`.
+
+[Unit]
+Description=step-ca Failure Notification for %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+# CONFIGURE: your notification command. systemd replaces %i with the failed unit and
+# %H with the host name. It runs the command without a shell, so $(hostname) would be
+# sent literally. Examples:
+#   Webhook:  curl -sf -X POST -H "Content-Type: application/json" -d '{"text":"%i FAILED on %H"}' https://chat.example.com/hooks/XXXX
+#   Mail:     sh -c 'systemctl status --no-pager %i.service | mail -s "%i FAILED on %H" admin@example.com'
+#   ntfy.sh:  curl -sf -d "%i FAILED on %H" https://ntfy.sh/your-topic
+ExecStart=/bin/sh -c 'echo "CONFIGURE ME: %i failed on %H" >&2; exit 1'
+
+# Security
+User=nobody
+PrivateTmp=true
+ProtectSystem=strict
+NoNewPrivileges=true
+MemoryMax=64M
+TimeoutStartSec=60

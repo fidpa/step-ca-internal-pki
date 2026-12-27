@@ -1,4 +1,8 @@
 #!/bin/bash
+# Copyright (c) 2026 Marc Allgeier (fidpa)
+# SPDX-License-Identifier: MIT
+# https://github.com/fidpa/step-ca-internal-pki
+#
 # ==============================================================================
 # sign-intermediate-ca.sh - Sign Intermediate CA with Offline Root CA
 # ==============================================================================
@@ -6,21 +10,31 @@
 #           holds the Root CA private key.
 # Run on:   Air-gapped machine (NO NETWORK!)
 #
-# Expected input files on USB:
+# Expected input files on the transport drive (USB_MOUNT):
 #   root_ca.crt              (public Root cert)
-#   root_ca.key.gpg          (GPG-encrypted Root private key)
 #   intermediate_ca.csr      (Intermediate CSR, generated on production server)
 #
-# Output (written to USB):
+# Expected input file in ROOT_KEY_DIR:
+#   root_ca.key.gpg          (GPG-encrypted Root private key)
+#
+# Output (written to the transport drive):
 #   intermediate_ca.crt
 #   intermediate-checksums.sha256
 #
 # Configuration via environment variables (defaults shown):
-#   USB_MOUNT             "/Volumes/USB"   (macOS) or "/mnt/usb" (Linux)
-#   INTERMEDIATE_VALIDITY "43800h"         (5 years)
+#   USB_MOUNT             "/Volumes/USB" (macOS) or "/mnt/usb" (Linux)
+#   ROOT_KEY_DIR          same as USB_MOUNT. Point it at a second drive, or at a
+#                         directory on this machine: the transport drive goes on to
+#                         your CA host, and the Root key must not go with it. The
+#                         script warns if the key is on the transport drive.
+#   INTERMEDIATE_VALIDITY "43800h"       (5 years)
+#
+# Exit codes: 0 done, 1 failed or refused, 130/143 interrupted.
+# The decrypted key is wiped in every case. If wiping fails, the script says so
+# and names the file.
 #
 # Example:
-#   USB_MOUNT="/Volumes/MyUSB" ./sign-intermediate-ca.sh
+#   USB_MOUNT="/Volumes/Transport" ROOT_KEY_DIR="/Volumes/RootKey" ./sign-intermediate-ca.sh
 # ==============================================================================
 
 set -euo pipefail
@@ -31,12 +45,18 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
 # ------------------------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------------------------
-readonly USB_MOUNT="${USB_MOUNT:-/Volumes/USB}"
-readonly WORK_DIR="${HOME}/.ca-signing-$(date +%Y%m%d-%H%M%S)"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    readonly USB_MOUNT="${USB_MOUNT:-/Volumes/USB}"
+else
+    readonly USB_MOUNT="${USB_MOUNT:-/mnt/usb}"
+fi
+readonly ROOT_KEY_DIR="${ROOT_KEY_DIR:-${USB_MOUNT}}"
+WORK_DIR="${HOME}/.ca-signing-$(date +%Y%m%d-%H%M%S)"
+readonly WORK_DIR
 readonly INTERMEDIATE_VALIDITY="${INTERMEDIATE_VALIDITY:-43800h}"  # 5 years
 
 readonly ROOT_CA_CRT="${USB_MOUNT}/root_ca.crt"
-readonly ROOT_CA_KEY_GPG="${USB_MOUNT}/root_ca.key.gpg"
+readonly ROOT_CA_KEY_GPG="${ROOT_KEY_DIR}/root_ca.key.gpg"
 readonly INTERMEDIATE_CSR="${USB_MOUNT}/intermediate_ca.csr"
 
 readonly DECRYPTED_ROOT_KEY="${WORK_DIR}/root_ca.key"
@@ -69,18 +89,49 @@ warn()    { echo -e "${YELLOW}⚠️  $*${NC}"; log "WARN: $*"; }
 error()   { echo -e "${RED}❌ $*${NC}" >&2; log "ERROR: $*"; }
 die()     { error "$*"; exit 1; }
 
+# Overwrites and removes the file. Fails if the tool fails or the file is still there.
 secure_delete() {
     local file="$1"
     [[ ! -f "${file}" ]] && return 0
     info "Securely deleting: ${file}"
     if command -v shred &> /dev/null; then
-        shred -vfz -n 10 "${file}" 2>&1 | tee -a "${SIGNING_LOG}" || true
+        shred -vfzu -n 10 "${file}" 2>&1 | tee -a "${SIGNING_LOG}" || return 1
     elif command -v gshred &> /dev/null; then
-        gshred -vfz -n 10 "${file}" 2>&1 | tee -a "${SIGNING_LOG}" || true
+        gshred -vfzu -n 10 "${file}" 2>&1 | tee -a "${SIGNING_LOG}" || return 1
     else
         warn "Using rm -P (3-pass) — install coreutils for stronger shred"
-        rm -Pv "${file}" 2>&1 | tee -a "${SIGNING_LOG}" || true
+        rm -Pv "${file}" 2>&1 | tee -a "${SIGNING_LOG}" || return 1
     fi
+    [[ ! -e "${file}" ]]
+}
+
+# Returns 0 if any network is reachable, 1 if none is, 2 if nothing could check it.
+# The last probe needs no tool beyond bash and timeout, for systems without ping and curl.
+network_reachable() {
+    local checked=false host
+    if command -v ping &> /dev/null; then
+        checked=true
+        for host in 8.8.8.8 1.1.1.1; do
+            ping -c 1 -W 2 "${host}" &> /dev/null && return 0
+        done
+    fi
+    if command -v curl &> /dev/null; then
+        checked=true
+        curl -s --connect-timeout 2 https://example.com &> /dev/null && return 0
+    fi
+    if command -v timeout &> /dev/null; then
+        checked=true
+        for host in 8.8.8.8 1.1.1.1; do
+            timeout 2 bash -c ": < /dev/tcp/${host}/443" &> /dev/null && return 0
+        done
+    fi
+    [[ "${checked}" == "true" ]] && return 1
+    return 2
+}
+
+# True if the Root key lies on the drive that goes on to the CA host
+key_on_transport_drive() {
+    [[ -e "${USB_MOUNT}/root_ca.key.gpg" ]]
 }
 
 sha256_checksum() {
@@ -93,15 +144,20 @@ sha256_checksum() {
 
 cleanup() {
     local exit_code=$?
+    trap - EXIT
     if [[ -f "${DECRYPTED_ROOT_KEY}" ]]; then
         warn "Cleaning up decrypted Root CA key..."
-        secure_delete "${DECRYPTED_ROOT_KEY}"
-        success "Decrypted key securely deleted"
+        if secure_delete "${DECRYPTED_ROOT_KEY}"; then
+            success "Decrypted key securely deleted"
+        else
+            error "DECRYPTED ROOT KEY STILL ON DISK: ${DECRYPTED_ROOT_KEY} — wipe it by hand!"
+            [[ ${exit_code} -ne 0 ]] || exit_code=1
+        fi
     fi
     if [[ ${exit_code} -ne 0 ]]; then
         error "Script failed! Check ${SIGNING_LOG} for details."
     fi
-    exit ${exit_code}
+    exit "${exit_code}"
 }
 
 # ------------------------------------------------------------------------------
@@ -131,10 +187,20 @@ preflight_checks() {
             error "Missing: ${file}"
             missing=true
         else
-            info "Found: $(basename "${file}")"
+            info "Found: ${file}"
         fi
     done
-    [[ "${missing}" == "true" ]] && die "Required files missing on USB!"
+    [[ "${missing}" == "true" ]] && die "Required files missing! (Root key elsewhere? Set ROOT_KEY_DIR=...)"
+
+    if key_on_transport_drive; then
+        echo ""
+        warn "ROOT KEY ON TRANSPORT DRIVE: ${USB_MOUNT}/root_ca.key.gpg"
+        warn "This drive goes on to your CA host. If that host is compromised, the"
+        warn "encrypted Root key can be copied and its passphrase attacked offline."
+        warn "Move the key to a second drive and set ROOT_KEY_DIR, or carry only"
+        warn "intermediate_ca.crt to the CA host on another drive."
+        echo ""
+    fi
 
     command -v step &> /dev/null || die "step CLI not installed! brew install step (macOS) or smallstep.com/docs"
     info "step CLI: $(step version 2>/dev/null | head -1)"
@@ -146,13 +212,13 @@ preflight_checks() {
     warn "CRITICAL: Verifying air-gap (network MUST be DISABLED)"
     echo ""
 
-    local network_ok=false
-    if ping -c 1 -W 2 8.8.8.8 &> /dev/null; then network_ok=true
-    elif ping -c 1 -W 2 1.1.1.1 &> /dev/null; then network_ok=true
-    elif curl -s --connect-timeout 2 https://example.com &> /dev/null; then network_ok=true
-    fi
+    local network_status=0
+    network_reachable || network_status=$?
 
-    if [[ "${network_ok}" == "true" ]]; then
+    if [[ ${network_status} -eq 2 ]]; then
+        die "Cannot verify the air-gap: none of ping, curl and timeout is installed."
+    fi
+    if [[ ${network_status} -eq 0 ]]; then
         echo ""
         error "╔══════════════════════════════════════════════════════════════════╗"
         error "║  NETWORK DETECTED! This machine is NOT air-gapped.               ║"
@@ -275,7 +341,7 @@ finalize() {
 
     # Delete decrypted key BEFORE copying anything — minimize attack window
     info "Securely deleting decrypted Root CA key..."
-    secure_delete "${DECRYPTED_ROOT_KEY}"
+    secure_delete "${DECRYPTED_ROOT_KEY}" || die "Wiping the decrypted Root CA key FAILED!"
     success "Decrypted key deleted"
 
     echo ""
@@ -314,18 +380,25 @@ print_summary() {
     echo "   macOS:  diskutil eject ${USB_MOUNT}"
     echo "   Linux:  sync && sudo umount ${USB_MOUNT}"
     echo ""
-    echo "3. Transport USB to your CA host (physically or scp)"
+    if key_on_transport_drive; then
+        echo "3. Copy intermediate_ca.crt to ANOTHER drive and take that one to your"
+        echo "   CA host. This drive holds the Root key and must stay offline."
+    else
+        echo "3. Take the USB to your CA host (it holds public files only)"
+    fi
     echo "4. Install intermediate_ca.crt to /opt/step-ca/certs/"
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    warn "REMINDER: root_ca.key.gpg stays on USB → secure storage (safe + redundant copy)!"
+    warn "REMINDER: ${ROOT_CA_KEY_GPG} stays offline → secure storage (safe + redundant copy)!"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
 }
 
 # ------------------------------------------------------------------------------
 main() {
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     preflight_checks
     setup_work_directory
     validate_input_files

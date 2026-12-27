@@ -65,18 +65,28 @@ Feature suggestions are welcome! Please:
 git clone https://github.com/YOUR_USERNAME/step-ca-internal-pki.git
 cd step-ca-internal-pki
 
-# Set up step-ca test environment
-mkdir -p /tmp/step-ca-test/{certs,secrets,config,db}
-docker compose -f config/step-ca-stack.yml up -d
+# Run the test suite. It works in throwaway containers and leaves a step-ca on this
+# machine alone.
+tests/run.sh
 
-# Test scripts
-./renewal/renew-service-cert.sh --help
-./monitoring/cert-exporter.sh --help
+# Only the scripts, on the older of the two Debian versions the CI uses
+tests/run.sh --unit --base debian:12.15-slim
+```
+
+For a step-ca to experiment with, give the stack its own directory, name and port.
+Without these variables it uses `/opt/step-ca`, your real installation if you have one:
+
+```bash
+export STEP_CA_HOME=/tmp/step-ca-test STEP_CA_CONTAINER=step-ca-test STEP_CA_PORT=19643
+mkdir -p "$STEP_CA_HOME"/{certs,secrets,config,db}
+# Fill the directories as in docs/SETUP.md, phases 2 and 3, then
+sudo chown -R 1000:1000 "$STEP_CA_HOME"
+docker compose -p step-ca-test -f config/step-ca-stack.yml up -d
 ```
 
 ### Prerequisites
 
-- Docker 20.10+
+- Docker 20.10+ with the compose plugin
 - Bash 4.0+
 - OpenSSL 1.1.1+
 - shellcheck (for linting)
@@ -86,7 +96,8 @@ docker compose -f config/step-ca-stack.yml up -d
 ### Bash Scripts
 
 - Use `shellcheck` for linting
-- Follow `set -uo pipefail` pattern
+- New scripts use `set -uo pipefail` without `-e` and check errors where they can be handled. The two scripts that set `-e` (`generate-intermediate-csr.sh`, `sign-intermediate-ca.sh`) keep it
+- Report success only after checking it; a script that could not check something says so
 - Use lowercase for variables, UPPERCASE for constants
 - Quote variables: `"$var"` not `$var`
 - Include SPDX license header
@@ -132,9 +143,9 @@ Closes #42
 
 Please test your changes:
 
-1. **Scripts**: Run with `--help` and test basic functionality
-2. **Docker configs**: Verify container starts successfully
-3. **Documentation**: Check links and formatting
+1. **Scripts**: `tests/run.sh`. A bug fix comes with a test that fails without it
+2. **Docker configs**: `tests/run.sh --stack` starts them
+3. **Documentation**: Run the commands you add as they are written, check links and formatting
 
 ## Questions?
 

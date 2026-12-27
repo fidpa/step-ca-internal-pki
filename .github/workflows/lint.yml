@@ -6,41 +6,66 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   shellcheck:
-    name: ShellCheck
-    runs-on: ubuntu-latest
+    name: ShellCheck and Bash Syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run ShellCheck on monitoring/
+      - name: Validate Bash syntax and run ShellCheck
         run: |
-          find monitoring -name "*.sh" -print0 | xargs -0 shellcheck --severity=error
+          shellcheck --version
+          mapfile -d '' scripts < <(git ls-files -z '*.sh' '*.bash')
+          echo "${#scripts[@]} scripts"
+          [ "${#scripts[@]}" -ge 11 ]
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck --severity=warning "${scripts[@]}"
 
-      - name: Run ShellCheck on renewal/
-        run: |
-          find renewal -name "*.sh" -print0 | xargs -0 shellcheck --severity=error
-
-      - name: Run ShellCheck on revocation/
-        run: |
-          find revocation -name "*.sh" -print0 | xargs -0 shellcheck --severity=error
-
-      - name: Run ShellCheck on examples/
-        run: |
-          find examples -name "*.sh" -print0 | xargs -0 shellcheck --severity=error
-
-      - name: Run ShellCheck on scripts/
-        run: |
-          find scripts -name "*.sh" -print0 | xargs -0 shellcheck --severity=error
-
-  syntax-check:
-    name: Bash Syntax
-    runs-on: ubuntu-latest
+  tests:
+    name: Tests (${{ matrix.base }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # OpenSSL 3.0 and 3.5
+        base: ['debian:12.15-slim', 'debian:13.8-slim']
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Validate Bash syntax
-        run: |
-          find monitoring renewal revocation examples scripts -name "*.sh" -print0 | xargs -0 -I {} bash -n {}
+      - name: Run the scripts in containers
+        env:
+          BASE: ${{ matrix.base }}
+        run: tests/run.sh --unit --base "$BASE"
+
+  stack:
+    name: Examples, alert rules and step-ca stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start them
+        run: tests/run.sh --stack

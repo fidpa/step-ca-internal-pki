@@ -1,40 +1,36 @@
 services:
   step-ca:
     image: smallstep/step-ca:0.29.0  # Pinned version (updated: 2026-01-21)
-    container_name: step-ca
+    container_name: ${STEP_CA_CONTAINER:-step-ca}
     restart: unless-stopped
 
-    # Ports
-    # CUSTOMIZE if conflicts exist:
-    # - 9200: HTTP-01 challenges (ACME)
-    # - 9643: HTTPS Admin API
-    #
-    # Option 1: Bind to all interfaces (simple)
+    # Port: HTTPS API and ACME directory.
+    # Published on this host only. Docker bypasses ufw, so an address of 0.0.0.0
+    # opens the CA to the whole network. If ACME clients on other machines need it,
+    # set STEP_CA_BIND_ADDRESS to the address of this server, for example in a .env
+    # file next to this one:
+    #   STEP_CA_BIND_ADDRESS=192.168.1.50
+    # There is no port for HTTP-01 challenges: step-ca connects to port 80 of the
+    # machine that requests the certificate, not the other way round.
     ports:
-      - "9200:9000"  # HTTP-01 challenges
-      - "9643:9443"  # HTTPS Admin API
-
-    # Option 2: Bind to specific IPs (advanced)
-    # Replace YOUR_IP with your server IP
-    # ports:
-    #   - "YOUR_IP:9200:9000"
-    #   - "YOUR_IP:9643:9443"
+      - "${STEP_CA_BIND_ADDRESS:-127.0.0.1}:${STEP_CA_PORT:-9643}:9443"
 
     # Volumes
     volumes:
-      - /opt/step-ca/config:/home/step/config:ro
-      - /opt/step-ca/db:/home/step/db
-      - /opt/step-ca/certs:/home/step/certs:ro
-      - /opt/step-ca/secrets:/home/step/secrets:ro
+      - ${STEP_CA_HOME:-/opt/step-ca}/config:/home/step/config:ro
+      - ${STEP_CA_HOME:-/opt/step-ca}/db:/home/step/db
+      - ${STEP_CA_HOME:-/opt/step-ca}/certs:/home/step/certs:ro
+      - ${STEP_CA_HOME:-/opt/step-ca}/secrets:/home/step/secrets:ro
 
     # Environment
     # NOTE: No DOCKER_STEPCA_INIT_* variables - CA must be manually configured
     #       via /opt/step-ca/config/ca.json before first start (see docs/SETUP.md)
     environment: {}
 
-    # Health check
+    # Health check. The URL is given here because the container has no defaults.json.
+    # "localhost" must be listed under dnsNames in ca.json (as in docs/SETUP.md).
     healthcheck:
-      test: ["CMD", "step", "ca", "health"]
+      test: ["CMD", "step", "ca", "health", "--ca-url", "https://localhost:9443", "--root", "/home/step/certs/root_ca.crt"]
       interval: 30s
       timeout: 10s
       retries: 3

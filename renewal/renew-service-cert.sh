@@ -12,18 +12,29 @@
 # Configuration via environment variables:
 #   STEP_CA_HOME           - step-ca installation directory (default: /opt/step-ca)
 #   STEP_CA_CERT_DIR       - Certificate storage directory (default: /etc/ssl/step-ca)
+#   STEP_CA_PASSWORD_FILE  - Passphrase of an encrypted Intermediate CA key
+#                            (default: $STEP_CA_HOME/secrets/password, ignored if empty)
 #   SERVICE_NAME           - Service identifier (default: service)
-#   RENEWAL_THRESHOLD      - Days before expiry to renew (default: 30)
+#   RENEWAL_THRESHOLD      - Days before expiry to renew, whole number (default: 30)
+#   CERT_VALIDITY_DAYS     - Lifetime of the new certificate in days
+#                            (default: same lifetime as the current certificate)
 #   SERVICE_RELOAD_CMD     - Command to reload service (default: systemctl reload nginx)
+#   SERVICE_RELOAD_TIMEOUT - Seconds before a hanging reload counts as failed (default: 120)
+#
+# Files per service in STEP_CA_CERT_DIR:
+#   <service>.san - Subject Alternative Names (required)
+#   <service>.ext - X.509 extensions of the certificate (optional, written by
+#                   examples/cert-request-template.sh)
+#
+# Exit codes:
+#   0 - Renewed, or no renewal needed
+#   1 - Failed; the previous certificate is still in place
 #
 # Example systemd timer setup:
 #   OnCalendar=daily
 #   Environment="SERVICE_NAME=myservice"
 
 set -uo pipefail
-
-# Serial file locking to prevent race conditions during concurrent renewals
-readonly SERIAL_LOCKFILE="/var/lock/step-ca-serial.lock"
 
 # Help function
 usage() {
@@ -45,9 +56,18 @@ DESCRIPTION:
 ENVIRONMENT VARIABLES:
     STEP_CA_HOME           step-ca installation directory (default: /opt/step-ca)
     STEP_CA_CERT_DIR       Certificate storage directory (default: /etc/ssl/step-ca)
+    STEP_CA_PASSWORD_FILE  Passphrase of an encrypted Intermediate CA key
+                           (default: $STEP_CA_HOME/secrets/password, ignored if empty)
     SERVICE_NAME           Service identifier (default: service)
-    RENEWAL_THRESHOLD      Days before expiry to renew (default: 30)
+    RENEWAL_THRESHOLD      Days before expiry to renew, whole number (default: 30)
+    CERT_VALIDITY_DAYS     Lifetime of the new certificate in days
+                           (default: same lifetime as the current certificate)
     SERVICE_RELOAD_CMD     Command to reload service (default: systemctl reload nginx)
+    SERVICE_RELOAD_TIMEOUT Seconds before a hanging reload counts as failed (default: 120)
+
+EXIT CODES:
+    0    Renewed, or no renewal needed
+    1    Failed; the previous certificate is still in place
 
 REQUIREMENTS:
     - openssl
@@ -106,15 +126,23 @@ check_dependencies
 # Configuration (override via environment)
 readonly STEP_CA_HOME="${STEP_CA_HOME:-/opt/step-ca}"
 readonly STEP_CA_CERT_DIR="${STEP_CA_CERT_DIR:-/etc/ssl/step-ca}"
+readonly STEP_CA_PASSWORD_FILE="${STEP_CA_PASSWORD_FILE:-${STEP_CA_HOME}/secrets/password}"
 readonly SERVICE_NAME="${SERVICE_NAME:-service}"
 readonly RENEWAL_THRESHOLD="${RENEWAL_THRESHOLD:-30}"
 readonly SERVICE_RELOAD_CMD="${SERVICE_RELOAD_CMD:-systemctl reload nginx}"
+readonly SERVICE_RELOAD_TIMEOUT="${SERVICE_RELOAD_TIMEOUT:-120}"
+CERT_VALIDITY_DAYS="${CERT_VALIDITY_DAYS:-}"
+
+# Lifetime used when the current certificate cannot serve as the reference
+readonly DEFAULT_VALIDITY_DAYS=90
 
 # Derived paths
 readonly LOG_PREFIX="[step-ca-renewal:${SERVICE_NAME}]"
 readonly CERT_PATH="${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt"
 readonly FULLCHAIN_PATH="${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt"
 readonly KEY_PATH="${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key"
+readonly SAN_CONFIG="${STEP_CA_CERT_DIR}/${SERVICE_NAME}.san"
+readonly EXT_CONFIG="${STEP_CA_CERT_DIR}/${SERVICE_NAME}.ext"
 readonly CA_CERT="${STEP_CA_HOME}/certs/intermediate_ca.crt"
 readonly CA_KEY="${STEP_CA_HOME}/secrets/intermediate_ca_key"
 readonly CA_SERIAL="${STEP_CA_HOME}/certs/intermediate_ca.srl"
@@ -133,12 +161,122 @@ cleanup() {
     if [[ -n "$TMPDIR" && -d "$TMPDIR" ]]; then
         rm -rf "$TMPDIR"
     fi
+    rm -f "${STAGED_FILES[@]}"
 }
+STAGED_FILES=()
 trap cleanup EXIT
+
+# --- BEGIN shared block (identical in renewal/renew-service-cert.sh and
+# examples/cert-request-template.sh, enforced by tests/consistency.bats) ---
+
+# Extensions of a service certificate, used when no <service>.ext exists.
+# Note: keyEncipherment is left out - it's RSA-specific; ECDSA uses digitalSignature only
+default_extensions() {
+    cat << 'EOFEXT'
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth, clientAuth
+EOFEXT
+}
+
+# Targets of which a backup was taken in this run
+declare -A BACKED_UP=()
+
+# Copy a file next to its target as <target>.new and compare the content: cp can
+# leave a truncated file behind on a full disk. An existing target passes on its
+# owner, group and mode, so a service that reads its key as non-root keeps access.
+stage_file() {
+    local source="$1" target="$2" default_mode="$3"
+
+    STAGED_FILES+=("${target}.new" "${target}.bak.new")
+    install -m 600 "$source" "${target}.new" || return 1
+    cmp -s "$source" "${target}.new" || return 1
+    if [[ -e "$target" ]]; then
+        cp --attributes-only --preserve=mode,ownership "$target" "${target}.new" || return 1
+    else
+        chmod "$default_mode" "${target}.new" || return 1
+    fi
+}
+
+# Keep the current file as <target>.bak. The previous backup is replaced only
+# once the new one is complete.
+backup_file() {
+    local target="$1"
+
+    [[ -e "$target" ]] || return 0
+    cp -p "$target" "${target}.bak.new" || return 1
+    cmp -s "$target" "${target}.bak.new" || return 1
+    mv -f "${target}.bak.new" "${target}.bak" || return 1
+    BACKED_UP["$target"]=1
+}
+
+# Put the previous files back. A rename needs no free disk space.
+restore_files() {
+    local target rc=0
+
+    for target in "$@"; do
+        if [[ -n "${BACKED_UP[$target]:-}" ]]; then
+            mv -f "${target}.bak" "$target" || rc=1
+        else
+            rm -f "$target" || rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# Usage: deploy_files <source> <target> <default mode> [<source> <target> <mode> ...]
+# Nothing is replaced until every new file and every backup is complete on disk.
+# rename(2) is atomic per file, not for the group: if one rename fails, the files
+# already replaced are put back. Signals are ignored for the renames.
+deploy_files() {
+    local -a targets=() replaced=()
+    local target
+
+    while [[ $# -ge 3 ]]; do
+        stage_file "$1" "$2" "$3" || return 1
+        targets+=("$2")
+        shift 3
+    done
+    sync "${targets[@]/%/.new}" || return 1
+    for target in "${targets[@]}"; do
+        backup_file "$target" || return 1
+    done
+
+    trap '' HUP INT TERM
+    for target in "${targets[@]}"; do
+        if ! mv -f "${target}.new" "$target"; then
+            [[ ${#replaced[@]} -eq 0 ]] || restore_files "${replaced[@]}"
+            trap - HUP INT TERM
+            return 1
+        fi
+        replaced+=("$target")
+    done
+    trap - HUP INT TERM
+}
+
+# --- END shared block ---
 
 # Root check
 if [[ $EUID -ne 0 ]]; then
     log_error "Must run as root (required for service reload)"
+    exit 1
+fi
+
+# Validate numbers: bash treats a failing comparison like "not below the threshold"
+is_whole_number() { [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]]; }
+
+if ! is_whole_number "$RENEWAL_THRESHOLD"; then
+    log_error "RENEWAL_THRESHOLD must be a whole number of days without unit, got: '$RENEWAL_THRESHOLD'"
+    exit 1
+fi
+if ! is_whole_number "$SERVICE_RELOAD_TIMEOUT" || [[ "$SERVICE_RELOAD_TIMEOUT" -eq 0 ]]; then
+    log_error "SERVICE_RELOAD_TIMEOUT must be a number of seconds above 0, got: '$SERVICE_RELOAD_TIMEOUT'"
+    exit 1
+fi
+if [[ -n "$CERT_VALIDITY_DAYS" ]] && { ! is_whole_number "$CERT_VALIDITY_DAYS" || [[ "$CERT_VALIDITY_DAYS" -eq 0 ]]; }; then
+    log_error "CERT_VALIDITY_DAYS must be a number of days above 0, got: '$CERT_VALIDITY_DAYS'"
     exit 1
 fi
 
@@ -165,40 +303,92 @@ if [[ ! -f "$ROOT_CA" ]]; then
     exit 1
 fi
 
-# Calculate days until expiry
-EXPIRY_DATE=$(openssl x509 -in "$CERT_PATH" -noout -enddate | cut -d= -f2)
-EXPIRY_EPOCH=$(date -d "$EXPIRY_DATE" +%s)
-NOW_EPOCH=$(date +%s)
-DAYS_LEFT=$(( (EXPIRY_EPOCH - NOW_EPOCH) / 86400 ))
+# True if certificate, key and fullchain belong together. They do not after a power
+# loss or SIGKILL between the three renames of a deployment.
+deployed_files_match() {
+    local cert_pubkey key_pubkey cert_id fullchain_id
 
-log_info "Certificate expires in $DAYS_LEFT days (threshold: $RENEWAL_THRESHOLD)"
+    cert_pubkey=$(openssl x509 -in "$CERT_PATH" -noout -pubkey 2>/dev/null) || return 1
+    key_pubkey=$(openssl pkey -in "$KEY_PATH" -passin pass: -pubout 2>/dev/null) || return 1
+    cert_id=$(openssl x509 -in "$CERT_PATH" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    fullchain_id=$(openssl x509 -in "$FULLCHAIN_PATH" -noout -fingerprint -sha256 2>/dev/null) || return 1
+    [[ "$cert_pubkey" == "$key_pubkey" && "$cert_id" == "$fullchain_id" ]]
+}
 
-# Renew if less than threshold days remaining (or --force)
-if [[ $DAYS_LEFT -lt $RENEWAL_THRESHOLD ]] || [[ $FORCE_RENEWAL -eq 1 ]]; then
-    [[ $FORCE_RENEWAL -eq 1 ]] && log_info "Force renewal requested (--force) - bypassing threshold"
-    log_info "Starting renewal..."
+# Decide whether to renew
+RENEWAL_REASON=""
+DAYS_LEFT=0
+CURRENT_VALIDITY_DAYS=0
+if CERT_DATES=$(openssl x509 -in "$CERT_PATH" -noout -startdate -enddate 2>/dev/null) &&
+   START_EPOCH=$(date -d "$(sed -n 's/^notBefore=//p' <<< "$CERT_DATES")" +%s) &&
+   EXPIRY_EPOCH=$(date -d "$(sed -n 's/^notAfter=//p' <<< "$CERT_DATES")" +%s); then
+    DAYS_LEFT=$(( (EXPIRY_EPOCH - $(date +%s)) / 86400 ))
+    CURRENT_VALIDITY_DAYS=$(( (EXPIRY_EPOCH - START_EPOCH + 43200) / 86400 ))
+    log_info "Certificate expires in $DAYS_LEFT days (threshold: $RENEWAL_THRESHOLD)"
 
-    # Create secure temporary directory
-    TMPDIR=$(mktemp -d -p /tmp step-ca-renewal.XXXXXX)
-    chmod 700 "$TMPDIR"
+    if [[ $DAYS_LEFT -lt $RENEWAL_THRESHOLD ]]; then
+        RENEWAL_REASON="fewer than $RENEWAL_THRESHOLD days left"
+    elif ! deployed_files_match; then
+        RENEWAL_REASON="certificate, key and fullchain do not belong together (interrupted deployment?)"
+    fi
+else
+    RENEWAL_REASON="certificate is unreadable: $CERT_PATH"
+fi
+[[ $FORCE_RENEWAL -eq 1 ]] && RENEWAL_REASON="force renewal requested (--force) - bypassing threshold"
 
-    # Load SAN configuration from external file if exists
-    SAN_CONFIG="${STEP_CA_CERT_DIR}/${SERVICE_NAME}.san"
-    if [[ -f "$SAN_CONFIG" ]]; then
-        log_info "Loading SANs from: $SAN_CONFIG"
-        # Expected format: DNS.1 = example.com\nIP.1 = 10.0.0.1
-        cp "$SAN_CONFIG" "$TMPDIR/alt_names.tmp"
+if [[ -z "$RENEWAL_REASON" ]]; then
+    log_info "No renewal needed ($DAYS_LEFT days remaining)"
+    exit 0
+fi
+log_info "Starting renewal: $RENEWAL_REASON"
+
+# Keep the lifetime the certificate was issued with. A certificate that lives no
+# longer than the threshold would be due again on the next run, so it is no reference.
+if [[ -z "$CERT_VALIDITY_DAYS" ]]; then
+    if [[ $CURRENT_VALIDITY_DAYS -gt $RENEWAL_THRESHOLD ]]; then
+        CERT_VALIDITY_DAYS=$CURRENT_VALIDITY_DAYS
     else
-        log_error "SAN configuration not found: $SAN_CONFIG"
-        log_info "Create ${SERVICE_NAME}.san with your Subject Alternative Names"
-        log_info "Example format:"
-        log_info "  DNS.1 = service.internal"
-        log_info "  IP.1 = 10.0.0.1"
+        CERT_VALIDITY_DAYS=$DEFAULT_VALIDITY_DAYS
+    fi
+fi
+
+# Create secure temporary directory
+if ! TMPDIR=$(mktemp -d -p /tmp step-ca-renewal.XXXXXX); then
+    log_error "Cannot create a temporary directory in /tmp"
+    exit 1
+fi
+chmod 700 "$TMPDIR"
+
+# Load SAN configuration from external file if exists
+if [[ -f "$SAN_CONFIG" ]]; then
+    log_info "Loading SANs from: $SAN_CONFIG"
+    # Expected format: DNS.1 = example.com\nIP.1 = 10.0.0.1
+    if ! cp "$SAN_CONFIG" "$TMPDIR/alt_names.tmp"; then
+        log_error "Cannot read SAN configuration: $SAN_CONFIG"
         exit 1
     fi
+else
+    log_error "SAN configuration not found: $SAN_CONFIG"
+    log_info "Create ${SERVICE_NAME}.san with your Subject Alternative Names"
+    log_info "Example format:"
+    log_info "  DNS.1 = service.internal"
+    log_info "  IP.1 = 10.0.0.1"
+    exit 1
+fi
 
-    # Create CSR config
-    cat > "$TMPDIR/renewal.cnf" << EOFCNF
+# Extensions the certificate was issued with
+if [[ -f "$EXT_CONFIG" ]]; then
+    log_info "Loading extensions from: $EXT_CONFIG"
+    if ! cp "$EXT_CONFIG" "$TMPDIR/extensions.tmp"; then
+        log_error "Cannot read extensions: $EXT_CONFIG"
+        exit 1
+    fi
+else
+    default_extensions > "$TMPDIR/extensions.tmp"
+fi
+
+# Create CSR config
+cat > "$TMPDIR/renewal.cnf" << EOFCNF
 [req]
 prompt = no
 default_md = sha256
@@ -215,144 +405,121 @@ subjectAltName = @alt_names
 $(cat "$TMPDIR/alt_names.tmp")
 EOFCNF
 
-    # Generate new key and CSR
-    if ! openssl ecparam -genkey -name prime256v1 -noout -out "$TMPDIR/key.pem" 2>/dev/null; then
-        log_error "Failed to generate private key"
-        exit 1
-    fi
-    chmod 600 "$TMPDIR/key.pem"
+# Generate new key and CSR
+if ! openssl ecparam -genkey -name prime256v1 -noout -out "$TMPDIR/key.pem" 2>/dev/null; then
+    log_error "Failed to generate private key"
+    exit 1
+fi
+chmod 600 "$TMPDIR/key.pem"
 
-    if ! openssl req -new -key "$TMPDIR/key.pem" -out "$TMPDIR/renewal.csr" -config "$TMPDIR/renewal.cnf" 2>/dev/null; then
-        log_error "Failed to generate CSR"
-        exit 1
-    fi
+if ! openssl req -new -key "$TMPDIR/key.pem" -out "$TMPDIR/renewal.csr" -config "$TMPDIR/renewal.cnf" 2>/dev/null; then
+    log_error "Failed to generate CSR"
+    exit 1
+fi
 
-    # Create signing extensions config
-    # Note: keyEncipherment removed - it's RSA-specific; ECDSA uses digitalSignature only
-    cat > "$TMPDIR/renewal-ext.cnf" << EOFEXT
+# Create signing extensions config
+cat > "$TMPDIR/renewal-ext.cnf" << EOFEXT
 [v3_ca]
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always,issuer
-basicConstraints = critical, CA:FALSE
-keyUsage = critical, digitalSignature
-extendedKeyUsage = serverAuth, clientAuth
+$(cat "$TMPDIR/extensions.tmp")
 subjectAltName = @alt_names
 
 [alt_names]
 $(cat "$TMPDIR/alt_names.tmp")
 EOFEXT
 
-    # Sign with Intermediate CA
-    # Note: -CAserial uses explicit path (required for systemd ProtectSystem=strict)
-    # flock ensures serial number is not duplicated during concurrent renewals
-    #
-    # Keep the lockfile world-writable: /var/lock is tmpfs (cleared on reboot) and
-    # the first process to recreate it owns it. In multi-user setups (e.g. remote
-    # signing over SSH as a non-root user) a root-owned 0644 lockfile would lock
-    # every other signer out.
-    touch "$SERIAL_LOCKFILE" 2>/dev/null || true
-    chmod 666 "$SERIAL_LOCKFILE" 2>/dev/null || true
-
-    # Signing stderr stays visible on purpose: suppressing it hides the actual
-    # CA error (bad extfile, unreadable key, serial trouble) behind a generic message
-    (
-        if ! flock -x -w 60 200; then
-            log_error "Failed to acquire serial file lock (timeout after 60s)"
-            exit 1
-        fi
-
-        if ! openssl x509 -req \
-            -in "$TMPDIR/renewal.csr" \
-            -CA "$CA_CERT" \
-            -CAkey "$CA_KEY" \
-            -CAserial "$CA_SERIAL" -CAcreateserial \
-            -out "$TMPDIR/renewal.crt" \
-            -days 90 \
-            -sha256 \
-            -extfile "$TMPDIR/renewal-ext.cnf" \
-            -extensions v3_ca; then
-            log_error "Failed to sign certificate"
-            exit 1
-        fi
-    ) 200>"$SERIAL_LOCKFILE"
-
-    # Check if subshell failed
-    if [[ ! -f "$TMPDIR/renewal.crt" ]]; then
-        log_error "Certificate signing failed (check previous errors)"
-        exit 1
-    fi
-
-    # Belt and suspenders: the signed certificate must embed the public key of
-    # the key generated above (guards against deploying a stale or foreign cert)
-    if [[ "$(openssl x509 -in "$TMPDIR/renewal.crt" -noout -pubkey 2>/dev/null)" != \
-          "$(openssl pkey -in "$TMPDIR/key.pem" -pubout 2>/dev/null)" ]]; then
-        log_error "Public key mismatch: signed certificate does not match generated key"
-        exit 1
-    fi
-
-    # Create fullchain
-    cat "$TMPDIR/renewal.crt" "$CA_CERT" > "$TMPDIR/renewal-fullchain.crt"
-
-    # Verify new certificate
-    if ! openssl verify -CAfile "$ROOT_CA" -untrusted "$CA_CERT" "$TMPDIR/renewal.crt" >/dev/null 2>&1; then
-        log_error "Certificate verification failed!"
-        exit 1
-    fi
-
-    log_info "Certificate verified, deploying..."
-
-    # Backup old certs
-    cp "$CERT_PATH" "${CERT_PATH}.bak"
-    cp "$FULLCHAIN_PATH" "${FULLCHAIN_PATH}.bak"
-    cp "$KEY_PATH" "${KEY_PATH}.bak"
-
-    # Atomic deployment: Stage with .new suffix, then atomic mv
-    # This prevents partial deployment if interrupted mid-operation
-    cp "$TMPDIR/renewal.crt" "${CERT_PATH}.new"
-    cp "$TMPDIR/key.pem" "${KEY_PATH}.new"
-    cp "$TMPDIR/renewal-fullchain.crt" "${FULLCHAIN_PATH}.new"
-
-    # Verify all .new files exist before swap
-    if [[ ! -f "${CERT_PATH}.new" ]] || [[ ! -f "${KEY_PATH}.new" ]] || [[ ! -f "${FULLCHAIN_PATH}.new" ]]; then
-        log_error "Staging failed - aborting deployment"
-        rm -f "${CERT_PATH}.new" "${KEY_PATH}.new" "${FULLCHAIN_PATH}.new"
-        exit 1
-    fi
-
-    # Set permissions before atomic swap
-    chmod 644 "${CERT_PATH}.new" "${FULLCHAIN_PATH}.new"
-    chmod 600 "${KEY_PATH}.new"
-
-    # Cleanup function for partial deployment failure
-    cleanup_partial_deployment() {
-        log_error "Deployment interrupted - cleaning up .new files"
-        rm -f "${CERT_PATH}.new" "${KEY_PATH}.new" "${FULLCHAIN_PATH}.new"
-    }
-    trap cleanup_partial_deployment EXIT
-
-    # Atomic swap (POSIX rename(2) - all or nothing per file)
-    mv "${CERT_PATH}.new" "$CERT_PATH"
-    mv "${KEY_PATH}.new" "$KEY_PATH"
-    mv "${FULLCHAIN_PATH}.new" "$FULLCHAIN_PATH"
-
-    # Success - restore original cleanup trap
-    trap cleanup EXIT
-    log_info "Certificate deployment successful"
-
-    # Reload service
-    # SECURITY NOTE: SERVICE_RELOAD_CMD is admin-configured via environment variable.
-    # Do NOT use user-provided input here. The eval is safe when configured by
-    # trusted admins only (e.g., SERVICE_RELOAD_CMD="systemctl reload nginx").
-    if ! eval "$SERVICE_RELOAD_CMD"; then
-        log_error "Service reload failed, rolling back..."
-        cp "${CERT_PATH}.bak" "$CERT_PATH"
-        cp "${FULLCHAIN_PATH}.bak" "$FULLCHAIN_PATH"
-        cp "${KEY_PATH}.bak" "$KEY_PATH"
-        eval "$SERVICE_RELOAD_CMD" || true
-        exit 1
-    fi
-
-    log_success "Certificate renewed successfully!"
-else
-    log_info "No renewal needed ($DAYS_LEFT days remaining)"
+# An encrypted CA key needs its passphrase from a file: there is no terminal under systemd
+CA_KEY_PASS=()
+if [[ -s "$STEP_CA_PASSWORD_FILE" ]]; then
+    CA_KEY_PASS=(-passin "file:${STEP_CA_PASSWORD_FILE}")
 fi
+
+# One signer at a time: concurrent runs would hand out the same serial number, and
+# two runs for the same service would mix up their files. The lock is taken on the
+# CA key itself, opened for reading: whoever may sign can take it, nobody else can
+# hold it, and no lock file has to be created (which a sandboxed unit could not, and
+# which a file left in /var/lock by another user would prevent).
+if ! exec 200< "$CA_KEY"; then
+    log_error "Cannot read Intermediate CA key: $CA_KEY"
+    exit 1
+fi
+if ! flock -x -w 60 200; then
+    log_error "Another run is signing with the Intermediate CA (timeout after 60s)"
+    exit 1
+fi
+
+# Sign with Intermediate CA
+# Note: -CAserial uses explicit path (required for systemd ProtectSystem=strict)
+# Signing stderr stays visible on purpose: suppressing it hides the actual
+# CA error (bad extfile, unreadable key, serial trouble) behind a generic message
+if ! openssl x509 -req \
+    -in "$TMPDIR/renewal.csr" \
+    -CA "$CA_CERT" \
+    -CAkey "$CA_KEY" "${CA_KEY_PASS[@]}" \
+    -CAserial "$CA_SERIAL" -CAcreateserial \
+    -out "$TMPDIR/renewal.crt" \
+    -days "$CERT_VALIDITY_DAYS" \
+    -sha256 \
+    -extfile "$TMPDIR/renewal-ext.cnf" \
+    -extensions v3_ca; then
+    log_error "Failed to sign certificate (check previous errors)"
+    exit 1
+fi
+
+# Belt and suspenders: the signed certificate must embed the public key of
+# the key generated above (guards against deploying a stale or foreign cert)
+if [[ "$(openssl x509 -in "$TMPDIR/renewal.crt" -noout -pubkey 2>/dev/null)" != \
+      "$(openssl pkey -in "$TMPDIR/key.pem" -pubout 2>/dev/null)" ]]; then
+    log_error "Public key mismatch: signed certificate does not match generated key"
+    exit 1
+fi
+
+# Create fullchain
+if ! cat "$TMPDIR/renewal.crt" "$CA_CERT" > "$TMPDIR/renewal-fullchain.crt"; then
+    log_error "Failed to create fullchain"
+    exit 1
+fi
+
+# Verify new certificate
+if ! openssl verify -CAfile "$ROOT_CA" -untrusted "$CA_CERT" "$TMPDIR/renewal.crt" >/dev/null 2>&1; then
+    log_error "Certificate verification failed!"
+    exit 1
+fi
+
+log_info "Certificate verified (valid for $CERT_VALIDITY_DAYS days), deploying..."
+
+if ! deploy_files \
+    "$TMPDIR/renewal.crt" "$CERT_PATH" 644 \
+    "$TMPDIR/key.pem" "$KEY_PATH" 600 \
+    "$TMPDIR/renewal-fullchain.crt" "$FULLCHAIN_PATH" 644; then
+    log_error "Deployment failed (disk full?) - the previous certificate stays in place"
+    exit 1
+fi
+exec 200<&-
+log_info "Certificate deployment successful"
+
+# Reload service
+# SECURITY NOTE: SERVICE_RELOAD_CMD is admin-configured via environment variable.
+# Do NOT use user-provided input here. Running it in a shell is safe when configured
+# by trusted admins only (e.g., SERVICE_RELOAD_CMD="systemctl reload nginx").
+export SERVICE_NAME CERT_PATH KEY_PATH FULLCHAIN_PATH
+reload_service() {
+    timeout --kill-after=10 "$SERVICE_RELOAD_TIMEOUT" bash -c "$SERVICE_RELOAD_CMD"
+}
+
+reload_service
+RELOAD_RC=$?
+if [[ $RELOAD_RC -ne 0 ]]; then
+    if [[ $RELOAD_RC -eq 124 || $RELOAD_RC -eq 137 ]]; then
+        log_error "Service reload timed out after ${SERVICE_RELOAD_TIMEOUT}s, rolling back..."
+    else
+        log_error "Service reload failed (exit code $RELOAD_RC), rolling back..."
+    fi
+    if ! restore_files "$CERT_PATH" "$KEY_PATH" "$FULLCHAIN_PATH"; then
+        log_error "Rollback incomplete - check the .bak files in $STEP_CA_CERT_DIR"
+        exit 1
+    fi
+    reload_service || log_error "Service reload failed with the previous certificate as well"
+    exit 1
+fi
+
+log_success "Certificate renewed successfully!"

@@ -75,27 +75,26 @@ cp /path/to/step-ca-internal-pki/examples/nextcloud/* .
 
 ### 2. Configure Environment
 
-Edit `docker-compose.yml`:
+Set the three passwords. Compose refuses to start while one of them is missing:
+
+```bash
+cp example.env .env
+chmod 600 .env
+nano .env
+```
+
+Adjust the host names in `docker-compose.yml`:
 
 ```yaml
 services:
   nextcloud:
     environment:
-      - MYSQL_DATABASE=nextcloud
-      - MYSQL_USER=nextcloud
-      - MYSQL_PASSWORD=changeme  # ← CHANGE THIS
-      - MYSQL_HOST=db
-      - NEXTCLOUD_ADMIN_USER=admin
-      - NEXTCLOUD_ADMIN_PASSWORD=changeme  # ← CHANGE THIS
       - NEXTCLOUD_TRUSTED_DOMAINS=nextcloud.internal 192.168.1.100
-      - OVERWRITEPROTOCOL=https
       - OVERWRITEHOST=nextcloud.internal
-
-  db:
-    environment:
-      - MYSQL_ROOT_PASSWORD=changeme  # ← CHANGE THIS
-      - MYSQL_PASSWORD=changeme  # ← MUST MATCH NEXTCLOUD PASSWORD
 ```
+
+The images are pinned to a full version. Nextcloud upgrades one major version at a time:
+raise the tag step by step, and back up before.
 
 ### 3. Start Services
 
@@ -155,18 +154,8 @@ client_max_body_size 20G;  # Allow 20 GB uploads
 server_name nextcloud.internal cloud.internal;  # Add additional domain
 ```
 
-**Enable OCSP stapling** (requires additional volume mount):
-
-```nginx
-ssl_stapling on;
-ssl_stapling_verify on;
-ssl_trusted_certificate /etc/nginx/ssl/root_ca.crt;
-```
-
-> **Note**: Add this volume mount to `docker-compose.yml` nginx service:
-> ```yaml
-> - /etc/ssl/step-ca/root_ca.crt:/etc/nginx/ssl/root_ca.crt:ro
-> ```
+**OCSP stapling**: leave it off. step-ca has no OCSP responder, see
+[NGINX_TLS.md](../../docs/NGINX_TLS.md#ocsp-stapling-not-available-here).
 
 ### Nextcloud Trusted Domains
 
@@ -198,41 +187,18 @@ docker exec -u www-data nextcloud php occ app:install spreed
 
 ### Auto-Renewal Setup
 
-Create systemd service for Nextcloud certificate renewal:
-
-**Service** (`/etc/systemd/system/step-ca-renew-nextcloud.service`):
+Install the renewal script and the unit templates as described in
+[SETUP.md, Phase 5](../../docs/SETUP.md#phase-5-set-up-auto-renewal), as
+`step-ca-renew-nextcloud.service` and `step-ca-renew-nextcloud.timer`. Set in the
+service:
 
 ```ini
-[Unit]
-Description=Renew Nextcloud step-ca Certificate
-After=network.target
-
-[Service]
-Type=oneshot
 Environment="SERVICE_NAME=nextcloud"
-Environment="STEP_CA_HOME=/opt/step-ca"
-Environment="STEP_CA_CERT_DIR=/etc/ssl/step-ca"
-Environment="RENEWAL_THRESHOLD=30"
-Environment="SERVICE_RELOAD_CMD=docker compose -f /path/to/nextcloud/docker-compose.yml restart nginx"
-ExecStart=/usr/local/bin/renew-service-cert.sh
-User=root
+Environment="SERVICE_RELOAD_CMD=docker restart nextcloud-nginx"
 ```
 
-**Timer** (`/etc/systemd/system/step-ca-renew-nextcloud.timer`):
-
-```ini
-[Unit]
-Description=Renew Nextcloud Certificate Timer
-
-[Timer]
-OnCalendar=*-*-* 04:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable timer:
+The container has to restart: it mounts the certificate files one by one, and after a
+renewal `nginx -s reload` would load the old ones again.
 
 ```bash
 sudo systemctl daemon-reload
@@ -252,11 +218,16 @@ Export Nextcloud certificate expiry to Prometheus:
 sudo tee /etc/systemd/system/step-ca-exporter-nextcloud.service << 'EOF'
 [Unit]
 Description=step-ca Nextcloud Certificate Exporter
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 Environment="SERVICE_NAME=nextcloud"
 Environment="OUTPUT_FILE=/var/lib/node_exporter/textfile_collector/step_ca_nextcloud.prom"
+# Leave these two out in exactly one exporter unit per host (monitoring/README.md)
+Environment="EXPORT_CA_METRICS=false"
+Environment="EXPORT_CONTAINER_METRIC=false"
+TimeoutStartSec=60
 ExecStart=/usr/local/bin/cert-exporter.sh
 User=root
 EOF
@@ -296,17 +267,23 @@ docker exec -i nextcloud-db mysql -u root -p<root-password> nextcloud < nextclou
 ### Data Backup
 
 ```bash
-# Backup Nextcloud data (files, config)
-docker run --rm \
-    -v nextcloud_data:/data \
-    -v $(pwd):/backup \
-    alpine tar czf /backup/nextcloud-data-backup.tar.gz /data
+# Backup Nextcloud data (files, config). --volumes-from takes the volume from the
+# container: Compose prefixes volume names, and docker run -v creates a new, empty volume
+# for a name that does not exist. The archive contains config.php with its passwords.
+docker exec -u www-data nextcloud php occ maintenance:mode --on
+docker run --rm --volumes-from nextcloud -v "$(pwd)":/backup \
+    alpine sh -c 'umask 077 && tar czf /backup/nextcloud-data-backup.tar.gz /var/www/html'
+docker exec -u www-data nextcloud php occ maintenance:mode --off
+
+# Check: the archive must contain the configuration
+sudo tar tzf nextcloud-data-backup.tar.gz var/www/html/config/config.php
 
 # Restore
-docker run --rm \
-    -v nextcloud_data:/data \
-    -v $(pwd):/backup \
+docker compose stop nextcloud
+docker run --rm --volumes-from nextcloud -v "$(pwd)":/backup \
     alpine tar xzf /backup/nextcloud-data-backup.tar.gz -C /
+docker compose start nextcloud
+docker exec -u www-data nextcloud php occ maintenance:mode --off
 ```
 
 ---

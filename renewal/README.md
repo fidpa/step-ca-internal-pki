@@ -38,43 +38,58 @@ sudo SERVICE_NAME=myservice ./renew-service-cert.sh --force
 |----------|---------|-------------|
 | `STEP_CA_HOME` | `/opt/step-ca` | step-ca installation directory |
 | `STEP_CA_CERT_DIR` | `/etc/ssl/step-ca` | Certificate storage directory |
+| `STEP_CA_PASSWORD_FILE` | `$STEP_CA_HOME/secrets/password` | Passphrase of an encrypted Intermediate CA key, ignored if empty |
 | `SERVICE_NAME` | `service` | Service identifier |
-| `RENEWAL_THRESHOLD` | `30` | Days before expiry to renew |
+| `RENEWAL_THRESHOLD` | `30` | Days before expiry to renew. A whole number without unit |
+| `CERT_VALIDITY_DAYS` | lifetime of the current certificate | Lifetime of the new certificate in days |
 | `SERVICE_RELOAD_CMD` | `systemctl reload nginx` | Command to reload service |
+| `SERVICE_RELOAD_TIMEOUT` | `120` | Seconds before a hanging reload counts as failed |
 
 ## Workflow
 
-1. **Check Expiry**: Script checks certificate expiry date
-2. **Threshold**: If expiry < `RENEWAL_THRESHOLD` days (or `--force`), renewal triggers
-3. **Request**: New key + CSR generated, SANs loaded from `<SERVICE_NAME>.san` (single source)
-4. **Sign**: flock-protected signing with the Intermediate CA
+1. **Check**: Days until expiry, and whether certificate, key and fullchain belong together
+2. **Decide**: Fewer than `RENEWAL_THRESHOLD` days left, files that do not match (after an interrupted deployment), or `--force`
+3. **Request**: New key + CSR generated, SANs from `<SERVICE_NAME>.san`, extensions from `<SERVICE_NAME>.ext`, lifetime from the current certificate
+4. **Sign**: One signer at a time, locked with `flock` on the Intermediate CA key
 5. **Verify**: Public-key match (cert ↔ new key) + full chain verification
-6. **Deploy**: Atomic staging + `mv` into `STEP_CA_CERT_DIR` (with `.bak` rollback)
-7. **Reload**: `SERVICE_RELOAD_CMD` executes to apply the new certificate (rollback on failure)
+6. **Deploy**: New files and `.bak` copies are written and compared first, then moved into `STEP_CA_CERT_DIR`. Owner, group and mode of the existing files are kept
+7. **Reload**: `SERVICE_RELOAD_CMD` executes to apply the new certificate (rollback on failure or timeout)
+
+The script exits with 0 if it renewed or nothing was due, and with 1 on any failure. After
+a failure the previous certificate is in place.
+
+**Service in a container**: use `SERVICE_RELOAD_CMD=docker restart <container>`. A container
+that mounts the certificate files one by one keeps the old ones until it is restarted;
+`nginx -s reload` inside it succeeds and goes on serving the old certificate.
 
 **Changing SANs**: Edit `${STEP_CA_CERT_DIR}/${SERVICE_NAME}.san`, then run once
 with `--force` — the next timer run alone would not re-issue until the threshold.
 
-**Failure visibility**: Renewals run unattended — wire up
-`../systemd/step-ca-renew-failure-notify.service.template` via `OnFailure=`
-so a failed nightly run notifies you instead of surfacing as a browser
-warning weeks later.
+**Changing the lifetime**: Run once with `--force` and `CERT_VALIDITY_DAYS` set. Later
+renewals keep it.
+
+**Failure visibility**: Renewals run unattended — install
+`../systemd/step-ca-failure-notify@.service.template` with your notification command, so a
+failed nightly run notifies you instead of surfacing as a browser warning weeks later.
 
 ## Integration with systemd
 
 For automated daily checks, use the systemd templates:
 
 ```bash
-# Copy templates
-sudo cp ../systemd/step-ca-renew.service.template /etc/systemd/system/myservice-renew.service
-sudo cp ../systemd/step-ca-renew.timer.template /etc/systemd/system/myservice-renew.timer
+# Install the script
+sudo install -m 755 renew-service-cert.sh /usr/local/bin/
 
-# Edit service file with your settings
-sudo systemctl edit myservice-renew.service
+# Copy templates
+sudo cp ../systemd/step-ca-renew.service.template /etc/systemd/system/step-ca-renew-myservice.service
+sudo cp ../systemd/step-ca-renew.timer.template /etc/systemd/system/step-ca-renew-myservice.timer
+
+# Set SERVICE_NAME and SERVICE_RELOAD_CMD
+sudo nano /etc/systemd/system/step-ca-renew-myservice.service
 
 # Enable timer
 sudo systemctl daemon-reload
-sudo systemctl enable --now myservice-renew.timer
+sudo systemctl enable --now step-ca-renew-myservice.timer
 ```
 
 ## Requirements

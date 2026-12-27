@@ -19,14 +19,23 @@
 #                             Set to "false" on cert-consumer hosts that do not
 #                             run the step-ca container - otherwise the
 #                             StepCAContainerDown alert fires permanently there.
+#   EXPORT_CA_METRICS       - Export the metrics of root and intermediate CA
+#                             (default: true). With one exporter per service on
+#                             the same host, set this and EXPORT_CONTAINER_METRIC
+#                             to "false" on all but one: node_exporter rejects a
+#                             series that occurs in two files.
 #
 # Exported Metrics:
 #   step_ca_cert_expiry_seconds{type,service_name|cn} - Unix epoch of expiry
 #   step_ca_cert_days_remaining{type,service_name|cn} - Days until expiry
-#   step_ca_container_up - Docker container health (1=up, 0=down)
-#   step_ca_scrape_timestamp_seconds - Scrape timestamp
+#   step_ca_container_up - Docker container (1=running, 0=down or unhealthy)
+#   step_ca_scrape_timestamp_seconds{service_name} - Scrape timestamp
 #
 # Note: Service certs use 'service_name' label, CA certs use 'cn' label
+#
+# Exit codes:
+#   0 - Metrics written
+#   1 - Metrics could not be written; an existing OUTPUT_FILE is unchanged
 #
 # Example systemd timer:
 #   OnCalendar=hourly
@@ -58,12 +67,21 @@ ENVIRONMENT VARIABLES:
     EXPORT_CONTAINER_METRIC Export step_ca_container_up (default: true).
                             Set "false" on hosts without the step-ca container,
                             otherwise StepCAContainerDown fires permanently.
+    EXPORT_CA_METRICS       Export root and intermediate CA (default: true).
+                            With one exporter per service on the same host, set
+                            this and EXPORT_CONTAINER_METRIC to "false" on all
+                            but one: node_exporter rejects duplicate series.
 
 EXPORTED METRICS:
-    step_ca_cert_expiry_seconds{type,cn}    Unix epoch of certificate expiry
-    step_ca_cert_days_remaining{type,cn}    Days until certificate expiry
-    step_ca_container_up                    Docker container health (1=up, 0=down)
-    step_ca_scrape_timestamp_seconds        Scrape timestamp
+    step_ca_cert_expiry_seconds{type,LABEL}         Unix epoch of certificate expiry
+    step_ca_cert_days_remaining{type,LABEL}         Days until certificate expiry
+        LABEL is service_name for type="service", cn for "intermediate" and "root"
+    step_ca_container_up                            Docker container (1=running, 0=down or unhealthy)
+    step_ca_scrape_timestamp_seconds{service_name}  Scrape timestamp
+
+EXIT CODES:
+    0    Metrics written
+    1    Metrics could not be written; an existing OUTPUT_FILE is unchanged
 
 REQUIREMENTS:
     - openssl
@@ -121,6 +139,7 @@ readonly STEP_CA_CERT_DIR="${STEP_CA_CERT_DIR:-/etc/ssl/step-ca}"
 readonly SERVICE_NAME="${SERVICE_NAME:-service}"
 readonly DOCKER_CONTAINER="${DOCKER_CONTAINER:-step-ca}"
 readonly EXPORT_CONTAINER_METRIC="${EXPORT_CONTAINER_METRIC:-true}"
+readonly EXPORT_CA_METRICS="${EXPORT_CA_METRICS:-true}"
 OUTPUT_FILE="${OUTPUT_FILE:-}"  # Empty = stdout
 
 # Certificate paths
@@ -169,11 +188,20 @@ get_cert_cn() {
         return
     fi
 
-    # Extract CN value only (stop at comma or end of line)
-    openssl x509 -in "$cert_path" -noout -subject 2>/dev/null | \
-        sed -n 's/^.*CN[[:space:]]*=[[:space:]]*//p' | \
-        sed 's/[[:space:]]*$//' | \
-        sed 's/,.*//' || echo "unknown"
+    # One attribute per line, UTF-8 as is: the default output differs between OpenSSL
+    # versions in how it separates, quotes and escapes. A backslash still comes doubled.
+    local cn
+    cn=$(openssl x509 -in "$cert_path" -noout -subject -nameopt multiline,utf8,-esc_msb 2>/dev/null | \
+        sed -n 's/^ *commonName *= //p' | sed -n '1{s/\\\\/\\/g;p}')
+    echo "${cn:-unknown}"
+}
+
+# Function: Escape a Prometheus label value (backslash and double quote)
+escape_label() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '%s' "$value"
 }
 
 # Function: Calculate days remaining
@@ -190,20 +218,25 @@ days_remaining() {
     echo $(( (expiry_epoch - now_epoch) / 86400 ))
 }
 
-# Function: Check Docker container health
+# Function: Check Docker container state, including its health check if it has one
 check_container_health() {
     local container="$1"
+    local state
 
     if ! command -v docker >/dev/null 2>&1; then
         echo "0"  # Docker not available
         return
     fi
 
-    if docker ps --filter "name=${container}" --filter "status=running" --format '{{.Names}}' 2>/dev/null | grep -q "^${container}$"; then
-        echo "1"  # Container running
-    else
-        echo "0"  # Container not running
-    fi
+    # The time limit covers a Docker daemon that accepts the call and never answers
+    state=$(timeout 10 docker container inspect \
+        --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' \
+        "$container" 2>/dev/null)
+    case "$state" in
+        running/unhealthy) echo "0" ;;
+        running/*)         echo "1" ;;
+        *)                 echo "0" ;;  # Not running, unknown, or no answer from Docker
+    esac
 }
 
 # Collect metrics
@@ -211,15 +244,15 @@ NOW=$(date +%s)
 
 SERVICE_EXPIRY=$(get_cert_expiry "$SERVICE_CERT")
 # Use SERVICE_NAME directly for consistent alert grouping (not CN from certificate)
-SERVICE_LABEL="$SERVICE_NAME"
+SERVICE_LABEL=$(escape_label "$SERVICE_NAME")
 SERVICE_DAYS=$(days_remaining "$SERVICE_EXPIRY")
 
 INTERMEDIATE_EXPIRY=$(get_cert_expiry "$INTERMEDIATE_CA")
-INTERMEDIATE_CN=$(get_cert_cn "$INTERMEDIATE_CA")
+INTERMEDIATE_CN=$(escape_label "$(get_cert_cn "$INTERMEDIATE_CA")")
 INTERMEDIATE_DAYS=$(days_remaining "$INTERMEDIATE_EXPIRY")
 
 ROOT_EXPIRY=$(get_cert_expiry "$ROOT_CA")
-ROOT_CN=$(get_cert_cn "$ROOT_CA")
+ROOT_CN=$(escape_label "$(get_cert_cn "$ROOT_CA")")
 ROOT_DAYS=$(days_remaining "$ROOT_EXPIRY")
 
 # Container health only where the step-ca container actually runs
@@ -230,23 +263,27 @@ if [[ "$EXPORT_CONTAINER_METRIC" == "true" ]]; then
 fi
 
 # Generate Prometheus metrics
-{
+METRICS=$(
     echo "# HELP step_ca_cert_expiry_seconds Unix epoch of certificate expiry"
     echo "# TYPE step_ca_cert_expiry_seconds gauge"
     echo "step_ca_cert_expiry_seconds{type=\"service\",service_name=\"${SERVICE_LABEL}\"} ${SERVICE_EXPIRY}"
-    echo "step_ca_cert_expiry_seconds{type=\"intermediate\",cn=\"${INTERMEDIATE_CN}\"} ${INTERMEDIATE_EXPIRY}"
-    echo "step_ca_cert_expiry_seconds{type=\"root\",cn=\"${ROOT_CN}\"} ${ROOT_EXPIRY}"
+    if [[ "$EXPORT_CA_METRICS" == "true" ]]; then
+        echo "step_ca_cert_expiry_seconds{type=\"intermediate\",cn=\"${INTERMEDIATE_CN}\"} ${INTERMEDIATE_EXPIRY}"
+        echo "step_ca_cert_expiry_seconds{type=\"root\",cn=\"${ROOT_CN}\"} ${ROOT_EXPIRY}"
+    fi
 
     echo ""
     echo "# HELP step_ca_cert_days_remaining Days until certificate expiry"
     echo "# TYPE step_ca_cert_days_remaining gauge"
     echo "step_ca_cert_days_remaining{type=\"service\",service_name=\"${SERVICE_LABEL}\"} ${SERVICE_DAYS}"
-    echo "step_ca_cert_days_remaining{type=\"intermediate\",cn=\"${INTERMEDIATE_CN}\"} ${INTERMEDIATE_DAYS}"
-    echo "step_ca_cert_days_remaining{type=\"root\",cn=\"${ROOT_CN}\"} ${ROOT_DAYS}"
+    if [[ "$EXPORT_CA_METRICS" == "true" ]]; then
+        echo "step_ca_cert_days_remaining{type=\"intermediate\",cn=\"${INTERMEDIATE_CN}\"} ${INTERMEDIATE_DAYS}"
+        echo "step_ca_cert_days_remaining{type=\"root\",cn=\"${ROOT_CN}\"} ${ROOT_DAYS}"
+    fi
 
     if [[ "$EXPORT_CONTAINER_METRIC" == "true" ]]; then
         echo ""
-        echo "# HELP step_ca_container_up step-ca Docker container health (1=up, 0=down)"
+        echo "# HELP step_ca_container_up step-ca Docker container (1=running, 0=down or unhealthy)"
         echo "# TYPE step_ca_container_up gauge"
         echo "step_ca_container_up ${CONTAINER_UP}"
     fi
@@ -254,15 +291,24 @@ fi
     echo ""
     echo "# HELP step_ca_scrape_timestamp_seconds Unix epoch of metric collection"
     echo "# TYPE step_ca_scrape_timestamp_seconds gauge"
-    echo "step_ca_scrape_timestamp_seconds ${NOW}"
-} | if [[ -z "$OUTPUT_FILE" ]]; then
+    echo "step_ca_scrape_timestamp_seconds{service_name=\"${SERVICE_LABEL}\"} ${NOW}"
+)
+
+if [[ -z "$OUTPUT_FILE" ]]; then
     # Output to stdout
-    cat
-else
-    # Atomic write to file (textfile collector pattern)
-    TMP_FILE=$(mktemp "${OUTPUT_FILE}.XXXXXX")
-    cat > "$TMP_FILE"
-    chmod 644 "$TMP_FILE"
-    mv "$TMP_FILE" "$OUTPUT_FILE"
-    TMP_FILE=""  # Prevent cleanup of moved file
+    printf '%s\n' "$METRICS" || exit 1
+    exit 0
+fi
+
+# Atomic write to file (textfile collector pattern). Every step is checked: a timer
+# that reports success while no metrics arrive leaves all expiry alerts silent.
+if ! TMP_FILE=$(mktemp "${OUTPUT_FILE}.XXXXXX"); then
+    log_error "Cannot create a file next to $OUTPUT_FILE (directory missing or not writable?)"
+    exit 1
+fi
+if ! printf '%s\n' "$METRICS" > "$TMP_FILE" ||
+   ! chmod 644 "$TMP_FILE" ||
+   ! mv -f "$TMP_FILE" "$OUTPUT_FILE"; then
+    log_error "Cannot write metrics to $OUTPUT_FILE"
+    exit 1
 fi

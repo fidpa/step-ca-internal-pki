@@ -27,7 +27,7 @@ services:
 
   # nginx TLS termination
   nginx:
-    image: nginx:alpine
+    image: nginx:1.30.9-alpine
     container_name: SERVICE_NAME-nginx
     restart: unless-stopped
     ports:
@@ -35,6 +35,9 @@ services:
       - "80:80"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      # Single files are mounted by inode: after a renewal the container still sees the
+      # old certificate. Restart it (SERVICE_RELOAD_CMD), "nginx -s reload" is not enough.
+      # Mounting the directory instead would expose the keys of all services to nginx.
       # Mount step-ca certificates
       - /etc/ssl/step-ca/SERVICE_NAME.crt:/etc/nginx/ssl/cert.crt:ro
       - /etc/ssl/step-ca/SERVICE_NAME.key:/etc/nginx/ssl/cert.key:ro

@@ -75,23 +75,19 @@ cp /path/to/step-ca-internal-pki/examples/vaultwarden/* .
 
 ### 2. Configure Environment
 
-Edit `docker-compose.yml`:
-
-```yaml
-services:
-  vaultwarden:
-    environment:
-      - ADMIN_TOKEN=changeme  # <- CHANGE THIS (generate: openssl rand -base64 48)
-      - SIGNUPS_ALLOWED=false  # Disable public signups after initial setup
-      - DOMAIN=https://vaultwarden.internal
-```
-
-**Generate secure admin token**:
-
 ```bash
-openssl rand -base64 48
-# Output: xK2m7n9p...  <- Use this as ADMIN_TOKEN
+cp example.env .env
+chmod 600 .env
+nano .env
 ```
+
+| Variable | Meaning |
+|----------|---------|
+| `SIGNUPS_ALLOWED` | `true` while you create your accounts, `false` afterwards. Without the line, signups are closed |
+| `ADMIN_TOKEN` | Password of the admin panel, for example from `openssl rand -base64 48`. Empty disables the panel |
+
+Set your host name under `DOMAIN` in `docker-compose.yml`. The `SMTP_*` values there are
+placeholders: Vaultwarden runs without mail, but invitations and password hints need it.
 
 ### 3. Start Services
 
@@ -114,17 +110,18 @@ docker compose ps
 
 Open browser: `https://vaultwarden.internal`
 
-1. **Create account** (first user becomes admin)
-   - Email: `admin@example.com`
+1. **Create your accounts**, while `SIGNUPS_ALLOWED=true`
+   - Email: `you@example.com`
    - Password: **Strong master password** (16+ characters)
 
-2. **Access Admin Panel** (optional):
-   - URL: `https://vaultwarden.internal/admin`
-   - Token: Your `ADMIN_TOKEN` from docker-compose.yml
+2. **Close signups** as soon as you have them: until then, everybody who reaches the page
+   can create one
+   - Edit `.env`: `SIGNUPS_ALLOWED=false`
+   - Apply: `docker compose up -d`
 
-3. **Disable signups** after creating accounts:
-   - Edit `docker-compose.yml`: `SIGNUPS_ALLOWED=false`
-   - Restart: `docker compose up -d`
+3. **Access Admin Panel** (optional, needs `ADMIN_TOKEN` in `.env`):
+   - URL: `https://vaultwarden.internal/admin`
+   - Token: Your `ADMIN_TOKEN`. No account is an administrator by itself
 
 ---
 
@@ -163,41 +160,18 @@ Upgrade: websocket
 
 ### Auto-Renewal Setup
 
-Create systemd service for Vaultwarden certificate renewal:
-
-**Service** (`/etc/systemd/system/step-ca-renew-vaultwarden.service`):
+Install the renewal script and the unit templates as described in
+[SETUP.md, Phase 5](../../docs/SETUP.md#phase-5-set-up-auto-renewal), as
+`step-ca-renew-vaultwarden.service` and `step-ca-renew-vaultwarden.timer`. Set in the
+service:
 
 ```ini
-[Unit]
-Description=Renew Vaultwarden step-ca Certificate
-After=network.target
-
-[Service]
-Type=oneshot
 Environment="SERVICE_NAME=vaultwarden"
-Environment="STEP_CA_HOME=/opt/step-ca"
-Environment="STEP_CA_CERT_DIR=/etc/ssl/step-ca"
-Environment="RENEWAL_THRESHOLD=30"
-Environment="SERVICE_RELOAD_CMD=docker exec vaultwarden-nginx nginx -s reload"
-ExecStart=/usr/local/bin/renew-service-cert.sh
-User=root
+Environment="SERVICE_RELOAD_CMD=docker restart vaultwarden-nginx"
 ```
 
-**Timer** (`/etc/systemd/system/step-ca-renew-vaultwarden.timer`):
-
-```ini
-[Unit]
-Description=Renew Vaultwarden Certificate Timer
-
-[Timer]
-OnCalendar=*-*-* 04:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable timer:
+The container has to restart: it mounts the certificate files one by one, and after a
+renewal `nginx -s reload` would load the old ones again.
 
 ```bash
 sudo systemctl daemon-reload
@@ -217,11 +191,16 @@ Export Vaultwarden certificate expiry to Prometheus:
 sudo tee /etc/systemd/system/step-ca-exporter-vaultwarden.service << 'EOF'
 [Unit]
 Description=step-ca Vaultwarden Certificate Exporter
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 Environment="SERVICE_NAME=vaultwarden"
 Environment="OUTPUT_FILE=/var/lib/node_exporter/textfile_collector/step_ca_vaultwarden.prom"
+# Leave these two out in exactly one exporter unit per host (monitoring/README.md)
+Environment="EXPORT_CA_METRICS=false"
+Environment="EXPORT_CONTAINER_METRIC=false"
+TimeoutStartSec=60
 ExecStart=/usr/local/bin/cert-exporter.sh
 User=root
 EOF
@@ -253,19 +232,22 @@ sudo systemctl enable --now step-ca-exporter-vaultwarden.timer
 **Important**: Vaultwarden stores all data in SQLite database (`/data/db.sqlite3`).
 
 ```bash
-# Backup Vaultwarden data
-docker run --rm \
-    -v vaultwarden_data:/data \
-    -v $(pwd):/backup \
-    alpine tar czf /backup/vaultwarden-backup-$(date +%Y%m%d).tar.gz /data
+# Backup Vaultwarden data. --volumes-from takes /data from the container, wherever it is
+# stored (here: ./data). Vaultwarden is stopped for a moment so that the database is
+# complete.
+docker compose stop vaultwarden
+docker run --rm --volumes-from vaultwarden -v "$(pwd)":/backup \
+    alpine sh -c "umask 077 && tar czf /backup/vaultwarden-backup-$(date +%Y%m%d).tar.gz /data"
+docker compose start vaultwarden
+
+# Check: the archive must contain the database
+sudo tar tzf vaultwarden-backup-$(date +%Y%m%d).tar.gz data/db.sqlite3
 
 # Restore
-docker compose down
-docker run --rm \
-    -v vaultwarden_data:/data \
-    -v $(pwd):/backup \
+docker compose stop vaultwarden
+docker run --rm --volumes-from vaultwarden -v "$(pwd)":/backup \
     alpine tar xzf /backup/vaultwarden-backup-YYYYMMDD.tar.gz -C /
-docker compose up -d
+docker compose start vaultwarden
 ```
 
 ### Automated Backup Script
@@ -273,17 +255,26 @@ docker compose up -d
 ```bash
 #!/bin/bash
 # /usr/local/bin/backup-vaultwarden.sh
+set -uo pipefail
 
 BACKUP_DIR="/opt/backups/vaultwarden"
 RETENTION_DAYS=30
+NAME="vaultwarden-$(date +%Y%m%d-%H%M%S).tar.gz"
 
-mkdir -p "$BACKUP_DIR"
+umask 077
+mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR" || exit 1
 
-# Create backup
-docker run --rm \
-    -v vaultwarden_data:/data \
-    -v "$BACKUP_DIR":/backup \
-    alpine tar czf "/backup/vaultwarden-$(date +%Y%m%d-%H%M%S).tar.gz" /data
+# Create backup, with Vaultwarden stopped for a moment so that the database is complete
+trap 'docker start vaultwarden > /dev/null' EXIT
+docker stop vaultwarden > /dev/null || exit 1
+docker run --rm --volumes-from vaultwarden -v "$BACKUP_DIR":/backup \
+    alpine sh -c "umask 077 && tar czf '/backup/$NAME' /data"
+
+# Without the database it is no backup. Then the old ones stay, too.
+if ! tar tzf "$BACKUP_DIR/$NAME" data/db.sqlite3 > /dev/null; then
+    echo "Backup failed: $BACKUP_DIR/$NAME" >&2
+    exit 1
+fi
 
 # Remove old backups
 find "$BACKUP_DIR" -name "vaultwarden-*.tar.gz" -mtime +$RETENTION_DAYS -delete
@@ -306,18 +297,20 @@ find "$BACKUP_DIR" -name "vaultwarden-*.tar.gz" -mtime +$RETENTION_DAYS -delete
 **Fix**: Already configured in provided `nginx.conf`:
 
 ```nginx
-location /notifications/hub {
-    proxy_pass http://vaultwarden:3012;
+location /notifications/ {
+    proxy_pass http://vaultwarden;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
 }
 ```
 
-Verify:
+Older configurations send this path to port 3012. Vaultwarden no longer listens there.
+
+Verify, expected is status 101 after you have logged in:
 
 ```bash
-docker compose logs nginx | grep -i websocket
+docker compose logs nginx | grep notifications
 ```
 
 ### Certificate Not Trusted
@@ -328,16 +321,9 @@ docker compose logs nginx | grep -i websocket
 
 ### Admin Panel Returns 404
 
-**Cause**: `ADMIN_TOKEN` not set or container restarted.
+**Cause**: `ADMIN_TOKEN` is not set. The panel is disabled then.
 
-**Fix**: Ensure `ADMIN_TOKEN` is set in `docker-compose.yml`:
-
-```yaml
-environment:
-  - ADMIN_TOKEN=your-secure-token
-```
-
-Restart:
+**Fix**: Set `ADMIN_TOKEN` in `.env` and apply it:
 
 ```bash
 docker compose up -d
@@ -349,11 +335,10 @@ docker compose up -d
 
 ### Disable Public Signups
 
-After creating necessary accounts:
+After creating necessary accounts, in `.env`, followed by `docker compose up -d`:
 
-```yaml
-environment:
-  - SIGNUPS_ALLOWED=false
+```bash
+SIGNUPS_ALLOWED=false
 ```
 
 ### Use Strong Admin Token

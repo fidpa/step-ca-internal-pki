@@ -194,8 +194,8 @@ gpg --symmetric --cipher-algo AES256 root_ca_key.pem
 # Verify encrypted file exists
 ls -lh root_ca_key.pem.gpg
 
-# SECURELY DELETE unencrypted key
-shred -vfz -n 10 root_ca_key.pem
+# SECURELY DELETE unencrypted key (-u also removes the file)
+shred -vfzu -n 10 root_ca_key.pem
 ```
 
 ### Step 4: Backup Root CA
@@ -208,7 +208,9 @@ Create at least three copies on two media types with one of them offsite
 
 A fourth copy on the production server is convenient but does not count towards
 the rule, and it puts the encrypted Root key on the machine the Root key is
-supposed to stay away from.
+supposed to stay away from. For the same reason, the USB drive that carries
+certificates and CSR between the two machines is a different one than the drive
+with the key.
 
 **Store GPG passphrase** in password manager (1Password, Bitwarden).
 
@@ -219,7 +221,7 @@ supposed to stay away from.
 ### Step 1: Generate Intermediate Key
 
 ```bash
-# On production server
+# On production server, as root (sudo -i)
 mkdir -p /opt/step-ca/{certs,secrets,config,db}
 
 # Set secure permissions FIRST
@@ -236,9 +238,10 @@ chmod 600 /opt/step-ca/secrets/intermediate_ca_key
 ⚠️ **SECURITY WARNING**: The Intermediate CA private key is stored **unencrypted** on the production server. This is a design trade-off for automated certificate renewal. If the Docker container is compromised, ALL issued certificates are at risk.
 
 **Mitigation Options**:
-1. **GPG Encryption** (Manual): Encrypt key with GPG (requires manual decryption for renewal)
-2. **Hardware Security Module (HSM)**: Store key in HSM (YubiKey, Nitrokey, AWS CloudHSM)
-3. **Accept Risk**: For homelab/internal use, risk is acceptable with proper Docker security
+1. **Passphrase in a file**: Encrypt the key with a passphrase that step-ca and the renewal script read from `/opt/step-ca/secrets/password`. Renewal stays automatic. This protects a copy of the key alone, not a copy of the whole directory (see Phase 3 Step 3)
+2. **GPG Encryption** (Manual): Encrypt key with GPG (requires manual decryption for renewal)
+3. **Hardware Security Module (HSM)**: Store key in HSM (YubiKey, Nitrokey, AWS CloudHSM)
+4. **Accept Risk**: For homelab/internal use, risk is acceptable with proper Docker security
 
 For production environments, consider HSM integration or encrypt the Intermediate CA key and manually decrypt during renewals.
 
@@ -304,7 +307,7 @@ openssl verify -CAfile root_ca.crt intermediate_ca.crt
 
 # Wipe the decrypted copy. The GPG file from Phase 1 Step 3 stays as it is;
 # nothing needs re-encrypting.
-shred -vfz -n 10 root_ca_key.pem
+shred -vfzu -n 10 root_ca_key.pem
 ```
 
 **Transfer signed certificate back** to production server.
@@ -388,15 +391,21 @@ sudo install -o 1000 -g 1000 -m 600 /dev/null /opt/step-ca/secrets/password
 # echo -n 'your-passphrase' | sudo install -o 1000 -g 1000 -m 600 /dev/stdin /opt/step-ca/secrets/password
 ```
 
-> **Security trade-off**: An unencrypted intermediate key with an empty password file means the key is protected only by filesystem permissions. For higher security, encrypt the intermediate key with `openssl ec -aes-256-cbc` and store the passphrase in the password file. See `docs/ARCHITECTURE.md § Security Boundaries`.
+> **Security trade-off**: An unencrypted intermediate key with an empty password file means the key is protected only by filesystem permissions. For higher security, encrypt the intermediate key with `openssl ec -aes-256-cbc` and store the passphrase in the password file. The renewal script and the certificate template read the same file, so automatic renewal keeps working. A different location goes into `STEP_CA_PASSWORD_FILE`. See `docs/ARCHITECTURE.md § Security Boundaries`.
 
 ### Step 4: Deploy Docker Container
 
 ```bash
-# Use provided docker-compose template
-cp config/step-ca-stack.yml /opt/step-ca/
+# The container runs as UID 1000 and must be able to read all of this. Without it, the
+# container restarts forever and claims that there is no ca.json.
+sudo chown -R 1000:1000 /opt/step-ca
 
-# Edit ports if needed (default: 9200 for HTTP-01, 9643 for HTTPS)
+# Use provided docker-compose template
+sudo cp config/step-ca-stack.yml /opt/step-ca/
+
+# The CA listens on 127.0.0.1:9643. ACME clients on other machines need the address of
+# this server instead. Docker bypasses ufw, so choose the address with care:
+# echo "STEP_CA_BIND_ADDRESS=192.168.1.50" | sudo tee /opt/step-ca/.env
 
 # Start container (the file is not named docker-compose.yml, so -f is required)
 cd /opt/step-ca
@@ -406,6 +415,8 @@ docker compose -f step-ca-stack.yml up -d
 docker logs step-ca
 curl -k https://localhost:9643/health
 # Expected: {"status":"ok"}
+docker inspect --format '{{.State.Health.Status}}' step-ca
+# Expected after a minute: healthy
 ```
 
 ---
@@ -440,6 +451,8 @@ sudo /tmp/myservice-cert.sh
 - `/etc/ssl/step-ca/myservice.crt` - Certificate
 - `/etc/ssl/step-ca/myservice.key` - Private key (chmod 600)
 - `/etc/ssl/step-ca/myservice-fullchain.crt` - Full chain
+- `/etc/ssl/step-ca/myservice.san` - your DNS_SANS and IP_SANS, read by the renewal
+- `/etc/ssl/step-ca/myservice.ext` - X.509 extensions, read by the renewal
 
 **Verification**:
 ```bash
@@ -471,6 +484,10 @@ sudo cp systemd/step-ca-renew.service.template \
 
 sudo cp systemd/step-ca-renew.timer.template \
    /etc/systemd/system/step-ca-renew-myservice.timer
+
+# Notification for failed renewals, one unit for all services
+sudo cp systemd/step-ca-failure-notify@.service.template \
+   /etc/systemd/system/step-ca-failure-notify@.service
 ```
 
 ### Step 2: Configure Environment
@@ -483,18 +500,22 @@ Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
 ExecStart=/usr/local/bin/renew-service-cert.sh
 ```
 
+If nginx runs in a container, use `docker restart <container>` instead: a container
+that mounts the certificate files one by one keeps the old ones until it is restarted.
+
+Edit `/etc/systemd/system/step-ca-failure-notify@.service`: replace `ExecStart=` with a
+command that reaches you. The file has examples for webhook, mail and ntfy. Without this
+step, a failed renewal is visible in the journal only.
+
 ### Step 3: Enable Timer
 
 ```bash
 # Install renewal script
-cp renewal/renew-service-cert.sh /usr/local/bin/
-chmod +x /usr/local/bin/renew-service-cert.sh
+sudo install -m 755 renewal/renew-service-cert.sh /usr/local/bin/
 
-# Create SAN configuration file (required for auto-renewal)
-cat > /etc/ssl/step-ca/myservice.san << EOF
-DNS.1 = myservice.internal
-IP.1 = 10.0.0.2
-EOF
+# The template from Phase 4 has written the SANs for the renewal. Check them; create the
+# file by hand only for a certificate that was issued some other way.
+cat /etc/ssl/step-ca/myservice.san
 
 # Enable timer
 sudo systemctl daemon-reload
@@ -503,6 +524,9 @@ sudo systemctl enable --now step-ca-renew-myservice.timer
 # Verify
 systemctl status step-ca-renew-myservice.timer
 systemctl list-timers | grep step-ca-renew
+
+# Test the notification
+sudo systemctl start step-ca-failure-notify@test.service
 ```
 
 **Verification**:
@@ -512,10 +536,20 @@ systemctl list-timers step-ca-renew-myservice.timer
 # Should show "NEXT" time (when it will run next)
 
 # Manual trigger. Renews only if fewer than RENEWAL_THRESHOLD days remain;
-# a fresh certificate produces "No renewal needed". Use --force to re-issue anyway.
+# a fresh certificate produces "No renewal needed" and proves little.
 sudo systemctl start step-ca-renew-myservice.service
 journalctl -u step-ca-renew-myservice.service -n 50
-# Check logs for success
+
+# Renew once for real, under the restrictions of the unit: raise the threshold for a
+# single run. The override lies in /run and would not survive a reboot.
+DROPIN=/run/systemd/system/step-ca-renew-myservice.service.d
+sudo mkdir -p "$DROPIN"
+printf '[Service]\nEnvironment="RENEWAL_THRESHOLD=100"\n' | sudo tee "$DROPIN/test.conf"
+sudo systemctl daemon-reload
+sudo systemctl start step-ca-renew-myservice.service
+journalctl -u step-ca-renew-myservice.service -n 50   # "Certificate renewed successfully!"
+sudo rm "$DROPIN/test.conf"
+sudo systemctl daemon-reload
 
 # Verify certificate was renewed (timestamp should be recent)
 stat /etc/ssl/step-ca/myservice.crt

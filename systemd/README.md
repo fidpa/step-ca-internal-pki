@@ -6,9 +6,11 @@ systemd service and timer templates for automatic certificate renewal.
 
 ```
 systemd/
-├── step-ca-renew.service.template                # Service unit template
-├── step-ca-renew.timer.template                  # Timer unit template
-└── step-ca-renew-failure-notify.service.template # OnFailure notification hook
+├── step-ca-renew.service.template            # Service unit template
+├── step-ca-renew.timer.template              # Timer unit template
+├── step-ca-failure-notify@.service.template  # OnFailure notification hook
+├── check-time-sync.service                   # Clock synchronization check
+└── check-time-sync.timer                     # Hourly timer for it
 ```
 
 ## Files
@@ -17,18 +19,27 @@ systemd/
 |------|------|-------------|
 | `step-ca-renew.service.template` | Service | Renewal service template |
 | `step-ca-renew.timer.template` | Timer | Daily execution timer |
-| `step-ca-renew-failure-notify.service.template` | Service | Notification on failed renewal (`OnFailure=`) |
+| `step-ca-failure-notify@.service.template` | Service | Notification when a renewal, time check, exporter or backup fails (`OnFailure=`) |
+| `check-time-sync.service`, `check-time-sync.timer` | Service, Timer | Hourly check that the clock is synchronized |
 
 ## Quick Install
 
 ```bash
+# The script that the unit runs
+sudo install -m 755 ../renewal/renew-service-cert.sh /usr/local/bin/
+
 # Copy templates for your service (naming convention: step-ca-renew-<service>.*)
 sudo cp step-ca-renew.service.template /etc/systemd/system/step-ca-renew-myservice.service
 sudo cp step-ca-renew.timer.template /etc/systemd/system/step-ca-renew-myservice.timer
 
+# Notification on failure, one unit for all services
+sudo cp step-ca-failure-notify@.service.template /etc/systemd/system/step-ca-failure-notify@.service
+
 # Edit service file
 sudo nano /etc/systemd/system/step-ca-renew-myservice.service
 # Set: SERVICE_NAME, SERVICE_RELOAD_CMD
+sudo nano /etc/systemd/system/step-ca-failure-notify@.service
+# Set: ExecStart
 
 # Reload and enable
 sudo systemctl daemon-reload
@@ -73,23 +84,36 @@ RandomizedDelaySec=3600
 Persistent=true
 ```
 
-### step-ca-renew-failure-notify.service.template
+### step-ca-failure-notify@.service.template
 
 Renewals run unattended at night — without a notification hook, a silently
 failing renewal stays invisible until the certificate expires ~30 days later
 (or until your Prometheus alerts fire, if you deployed `../monitoring/`).
 
+The units of this repository already name it under `OnFailure=`. The part after the `@`
+is the unit that failed, so one file serves them all:
+
 ```bash
 # 1. Set your notification command (webhook, mail, ntfy, ...) in ExecStart
-sudo cp step-ca-renew-failure-notify.service.template /etc/systemd/system/step-ca-renew-failure-notify.service
-
-# 2. Uncomment OnFailure= in your renew service(s)
-#    OnFailure=step-ca-renew-failure-notify.service
-
+sudo cp step-ca-failure-notify@.service.template /etc/systemd/system/step-ca-failure-notify@.service
+sudo nano /etc/systemd/system/step-ca-failure-notify@.service
 sudo systemctl daemon-reload
 
-# 3. Test the notification path once
-sudo systemctl start step-ca-renew-failure-notify.service
+# 2. Test the notification path once
+sudo systemctl start step-ca-failure-notify@test.service
+```
+
+If the file is missing, a failed renewal still fails visibly in `systemctl --failed`, but
+nobody is told.
+
+### check-time-sync.service
+
+```bash
+sudo install -m 755 ../monitoring/check-time-sync.sh /usr/local/bin/
+sudo cp check-time-sync.service check-time-sync.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now check-time-sync.timer
+sudo systemctl start check-time-sync.service && journalctl -u check-time-sync.service -n 10
 ```
 
 **Tip — persistent file log**: On busy hosts, journald retention can be shorter
@@ -153,21 +177,24 @@ Common paths the renewal script writes to:
 | Path | What's written | Required when |
 |------|----------------|----------------|
 | `/etc/ssl/step-ca/` | New service certificate + key | Always |
+| `/opt/step-ca/certs/` | Serial number file `intermediate_ca.srl` | Always |
 | `/run/<your-state-dir>/` | Alert cooldown state files | If you use alert-throttling helpers |
-| `/var/log/<your-log>/` | Custom log file | If `StandardOutput=append:...` |
+
+The template lists the first two. A log file set with `StandardOutput=append:...` needs no
+entry, systemd opens it before the restrictions apply.
 
 **Example drop-in**: `/etc/systemd/system/step-ca-renew-myservice.service.d/paths.conf`
 
 ```ini
 [Service]
-ReadWritePaths=/etc/ssl/step-ca
 ReadWritePaths=/run/myproject-state
-# Add any custom log directory here too
 ```
+
+Entries of a drop-in are added to those of the unit.
 
 After creating the drop-in: `sudo systemctl daemon-reload`.
 
-> **Real-world bug**: Without `ReadWritePaths`, an alert helper that writes a cooldown state file to `/run/...` would silently fail to throttle and could spam emails every cron interval. Always test the renewal once manually (`systemctl start step-ca-renew-myservice.service`) and inspect logs for `Read-only file system`.
+> **Real-world bug**: Without `ReadWritePaths`, an alert helper that writes a cooldown state file to `/run/...` would silently fail to throttle and could spam emails every cron interval. Always test the renewal once and inspect logs for `Read-only file system`. A run that has nothing to renew does not write anything and proves nothing: [SETUP.md](../docs/SETUP.md#step-3-enable-timer) shows how to raise the threshold for a single run.
 
 ## See Also
 

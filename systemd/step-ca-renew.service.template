@@ -2,10 +2,10 @@
 Description=Renew step-ca Service Certificate
 After=network-online.target
 Wants=network-online.target
-# Optional: get notified when a renewal fails (renewals run unattended at night;
-# without a hook, the first symptom is often a browser warning weeks later).
-# See step-ca-renew-failure-notify.service.template
-#OnFailure=step-ca-renew-failure-notify.service
+# Renewals run unattended at night; without a hook, the first symptom is often a
+# browser warning weeks later. Install step-ca-failure-notify@.service.template and
+# set your notification command there. %N is the name of this unit.
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
@@ -18,12 +18,19 @@ Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
 # Environment="STEP_CA_HOME=/opt/step-ca"
 # Environment="STEP_CA_CERT_DIR=/etc/ssl/step-ca"
 # Environment="RENEWAL_THRESHOLD=30"
+# Environment="SERVICE_RELOAD_TIMEOUT=120"
 
 ExecStart=/usr/local/bin/renew-service-cert.sh
 
+# systemd sets no start timeout for Type=oneshot: a hanging run would block every
+# later run of the timer, without an error. Leave room for twice
+# SERVICE_RELOAD_TIMEOUT (reload, and reload after a rollback) plus two minutes.
+TimeoutStartSec=10min
+
 # Optional: persistent file log instead of the journal. Useful on hosts with
 # short journald retention (busy systems can rotate a night run away within
-# hours - a failed 03:30 renewal would leave no trace by morning):
+# hours - a failed 03:30 renewal would leave no trace by morning).
+# systemd opens the file itself, /var/log need not be in ReadWritePaths:
 #StandardOutput=append:/var/log/step-ca-renew.log
 #StandardError=append:/var/log/step-ca-renew.log
 
@@ -31,8 +38,10 @@ ExecStart=/usr/local/bin/renew-service-cert.sh
 User=root
 PrivateTmp=true
 ProtectSystem=strict
-# /opt/step-ca/certs needed for intermediate_ca.srl (serial file)
-ReadWritePaths=/etc/ssl/step-ca /var/log /opt/step-ca/certs
+NoNewPrivileges=true
+# /opt/step-ca/certs needed for intermediate_ca.srl (serial file).
+# If SERVICE_RELOAD_CMD writes files itself, add their directory here.
+ReadWritePaths=/etc/ssl/step-ca /opt/step-ca/certs
 
 # NOTE: No Restart= here. systemd rejects Restart=on-failure for Type=oneshot
 # units before v254 (e.g. Debian 12 ships v252) - the unit would fail to load.

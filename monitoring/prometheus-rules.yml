@@ -3,14 +3,17 @@ groups:
     interval: 60s
     rules:
       # Service Certificate Alerts
+      # Keep this threshold a few days BELOW RENEWAL_THRESHOLD of
+      # renew-service-cert.sh (default 30): the daily timer needs a chance to renew
+      # first. At 25 the alert means that about five nightly runs have failed.
       - alert: StepCAServiceCertExpiringSoon
-        expr: step_ca_cert_days_remaining{type="service"} < 30
+        expr: step_ca_cert_days_remaining{type="service"} < 25
         for: 1h
         labels:
           severity: warning
         annotations:
-          summary: "Service certificate expiring soon"
-          description: "Certificate {{ $labels.service_name }} expires in {{ $value }} days (threshold: 30 days)"
+          summary: "Service certificate was not renewed"
+          description: "Certificate {{ $labels.service_name }} expires in {{ $value }} days, automatic renewal should have replaced it at 30 days"
 
       - alert: StepCAServiceCertCritical
         expr: step_ca_cert_days_remaining{type="service"} < 7
@@ -59,8 +62,8 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "step-ca container is down"
-          description: "step-ca Docker container has been down for 5 minutes"
+          summary: "step-ca container is down or unhealthy"
+          description: "step-ca Docker container has been down or unhealthy for 5 minutes"
 
       # Metrics Staleness
       - alert: StepCAMetricsStale
@@ -70,4 +73,14 @@ groups:
           severity: warning
         annotations:
           summary: "step-ca metrics not updating"
-          description: "Certificate metrics haven't updated in {{ $value | humanizeDuration }} (>2h threshold)"
+          description: "Certificate metrics of {{ $labels.service_name }} haven't updated in {{ $value | humanizeDuration }} (>2h threshold)"
+
+      # No metrics at all: every other rule needs a series to fire on
+      - alert: StepCAMetricsMissing
+        expr: absent(step_ca_scrape_timestamp_seconds)
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "No step-ca metrics"
+          description: "No host reports step-ca certificate metrics. Expiry alerts cannot fire."

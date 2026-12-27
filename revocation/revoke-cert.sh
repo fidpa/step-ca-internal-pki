@@ -24,9 +24,14 @@
 # Requirements: openssl, docker (for step-ca container access), curl (for CRL verification)
 #
 # Configuration via environment variables:
-#   STEP_CA_HOME           - step-ca installation directory (default: /opt/step-ca)
 #   STEP_CA_CONTAINER      - Docker container name (default: step-ca)
-#   STEP_CA_CA_URL         - CA URL for step CLI (default: https://step-ca.internal:9643)
+#   STEP_CA_CA_URL         - CA URL as seen from inside the container
+#                            (default: https://localhost:9443)
+#   STEP_CA_PROVISIONER    - JWK provisioner that authorizes the revocation
+#                            (default: admin)
+#   STEP_CA_PROVISIONER_PASSWORD_FILE
+#                          - File on this host with the provisioner password. Without
+#                            it, step asks for provisioner and password on the terminal.
 #   CRL_ENDPOINT           - CRL distribution endpoint (default: https://localhost:9643/1.0/crl)
 #
 # Usage:
@@ -34,14 +39,21 @@
 #   revoke-cert.sh --cert <CERT_FILE> --reason <REASON>
 #
 # Reasons: keyCompromise, affiliationChanged, superseded, cessationOfOperation, unspecified
+#
+# Exit codes: 0 revoked (or dry run), 1 not revoked. A CRL that does not list the
+# certificate yet is a warning, not a failure.
 
 set -uo pipefail
 
 # Configuration (override via environment)
-readonly STEP_CA_HOME="${STEP_CA_HOME:-/opt/step-ca}"
 readonly STEP_CA_CONTAINER="${STEP_CA_CONTAINER:-step-ca}"
-readonly STEP_CA_CA_URL="${STEP_CA_CA_URL:-https://step-ca.internal:9643}"
+readonly STEP_CA_CA_URL="${STEP_CA_CA_URL:-https://localhost:9443}"
+readonly STEP_CA_PROVISIONER="${STEP_CA_PROVISIONER:-admin}"
+readonly STEP_CA_PROVISIONER_PASSWORD_FILE="${STEP_CA_PROVISIONER_PASSWORD_FILE:-}"
 readonly CRL_ENDPOINT="${CRL_ENDPOINT:-https://localhost:9643/1.0/crl}"
+
+# Seconds before an unresponsive Docker daemon, CA or CRL endpoint counts as failed
+readonly CALL_TIMEOUT=60
 
 # Derived paths
 readonly LOG_PREFIX="[step-ca-revoke]"
@@ -94,7 +106,8 @@ Usage: $(basename "$0") [OPTIONS]
 Revoke a certificate from the step-ca PKI.
 
 Options:
-  --serial <SERIAL>     Certificate serial number (hex or decimal)
+  --serial <SERIAL>     Certificate serial number, decimal or hex. Digits only are
+                        read as decimal: prefix such a hex number with 0x.
   --cert <FILE>         Certificate file (extracts serial automatically)
   --reason <REASON>     Revocation reason (required)
   --dry-run             Show what would be done without executing
@@ -109,13 +122,16 @@ Valid Reasons:
 
 Examples:
   # Revoke by serial number
-  $(basename "$0") --serial 123456789abcdef --reason keyCompromise
+  $(basename "$0") --serial 0x123456789abcdef --reason keyCompromise
 
   # Revoke by certificate file
   $(basename "$0") --cert /etc/ssl/step-ca/old-service.crt --reason superseded
 
   # Dry run (preview only)
   $(basename "$0") --cert /tmp/test.crt --reason unspecified --dry-run
+
+Environment: STEP_CA_CONTAINER, STEP_CA_CA_URL, STEP_CA_PROVISIONER,
+STEP_CA_PROVISIONER_PASSWORD_FILE, CRL_ENDPOINT (see revocation/README.md)
 
 EOF
     exit "${1:-0}"
@@ -130,6 +146,44 @@ validate_reason() {
         fi
     done
     return 1
+}
+
+# Convert a hex number of any length to decimal. Serial numbers have up to 160 bits,
+# more than shell arithmetic can hold, hence the groups of nine decimal digits.
+hex_to_decimal() {
+    local hex="$1" carry i j
+    local -a groups=(0)
+
+    for ((i = 0; i < ${#hex}; i++)); do
+        carry=$((16#${hex:i:1}))
+        for ((j = 0; j < ${#groups[@]}; j++)); do
+            carry=$((groups[j] * 16 + carry))
+            groups[j]=$((carry % 1000000000))
+            carry=$((carry / 1000000000))
+        done
+        [[ $carry -eq 0 ]] || groups+=("$carry")
+    done
+
+    printf '%d' "${groups[-1]}"
+    for ((j = ${#groups[@]} - 2; j >= 0; j--)); do
+        printf '%09d' "${groups[j]}"
+    done
+    echo
+}
+
+# Print a serial number as decimal, the only form step-ca accepts throughout: it
+# compares the subject of the token with the decimal serial number.
+normalize_serial() {
+    local serial="$1"
+
+    if [[ "$serial" =~ ^[0-9]+$ ]]; then
+        sed 's/^0*\([0-9]\)/\1/' <<< "$serial"
+    elif [[ "$serial" =~ ^(0[xX])?([0-9a-fA-F]+)$ ]]; then
+        hex_to_decimal "${BASH_REMATCH[2]}"
+    else
+        log_error "Not a serial number: $serial (expected decimal or hex)"
+        return 1
+    fi
 }
 
 # Extract serial from certificate file
@@ -150,7 +204,7 @@ extract_serial() {
         return 1
     fi
 
-    echo "$serial"
+    echo "0x$serial"
 }
 
 # Get certificate info for logging
@@ -175,14 +229,14 @@ check_container() {
         return 1
     fi
 
-    if ! docker ps --filter "name=$STEP_CA_CONTAINER" --format "{{.Names}}" 2>/dev/null | grep -q "^${STEP_CA_CONTAINER}$"; then
+    if ! timeout "$CALL_TIMEOUT" docker ps --filter "name=$STEP_CA_CONTAINER" --format "{{.Names}}" 2>/dev/null | grep -q "^${STEP_CA_CONTAINER}$"; then
         log_error "step-ca container is not running"
         return 1
     fi
 
     # Check health (optional, non-fatal)
     local status
-    status=$(docker inspect --format='{{.State.Health.Status}}' "$STEP_CA_CONTAINER" 2>/dev/null || echo "unknown")
+    status=$(timeout "$CALL_TIMEOUT" docker inspect --format='{{.State.Health.Status}}' "$STEP_CA_CONTAINER" 2>/dev/null || echo "unknown")
 
     if [[ "$status" != "healthy" && "$status" != "unknown" ]]; then
         log_warn "step-ca container health status: $status"
@@ -198,18 +252,52 @@ revoke_certificate() {
 
     log_info "Revoking certificate: Serial=$serial, Reason=$reason"
 
+    # --reason is free text for the log, --reasonCode is the RFC 5280 code
+    local -a ca=(--ca-url "$STEP_CA_CA_URL" --root "/home/step/certs/root_ca.crt")
+    local -a revoke=(step ca revoke "$serial" --reason "$reason" --reasonCode "$reason" "${ca[@]}")
+
     if [[ "$DRY_RUN" == true ]]; then
-        log_info "[DRY RUN] Would execute: docker exec $STEP_CA_CONTAINER step ca revoke $serial --reason $reason"
+        log_info "[DRY RUN] Would execute: docker exec $STEP_CA_CONTAINER ${revoke[*]}"
         return 0
     fi
 
-    # Execute revocation via step CLI in container
-    local output
-    if ! output=$(docker exec "$STEP_CA_CONTAINER" step ca revoke "$serial" \
-        --reason "$reason" \
-        --ca-url "$STEP_CA_CA_URL" \
-        --root "/home/step/certs/root_ca.crt" 2>&1); then
+    # Without a password file, step prompts. That needs a terminal, and its output
+    # must not be captured, or the prompt stays invisible.
+    if [[ -z "$STEP_CA_PROVISIONER_PASSWORD_FILE" ]]; then
+        if [[ ! -t 0 || ! -t 1 ]]; then
+            log_error "No terminal to ask for the provisioner password: set STEP_CA_PROVISIONER_PASSWORD_FILE"
+            return 1
+        fi
+        if ! docker exec -it "$STEP_CA_CONTAINER" "${revoke[@]}"; then
+            log_error "Revocation failed"
+            return 1
+        fi
+        log_info "Revocation successful"
+        return 0
+    fi
 
+    if [[ ! -r "$STEP_CA_PROVISIONER_PASSWORD_FILE" ]]; then
+        log_error "Cannot read password file: $STEP_CA_PROVISIONER_PASSWORD_FILE"
+        return 1
+    fi
+
+    # The password goes in via stdin and the one-time token via the environment, so
+    # neither shows up in the process list
+    local output token token_errors
+    token_errors=$(mktemp) || return 1
+    if ! token=$(timeout "$CALL_TIMEOUT" docker exec -i "$STEP_CA_CONTAINER" \
+        step ca token "$serial" --revoke \
+        --provisioner "$STEP_CA_PROVISIONER" \
+        --provisioner-password-file /dev/stdin \
+        "${ca[@]}" < "$STEP_CA_PROVISIONER_PASSWORD_FILE" 2> "$token_errors"); then
+        log_error "Cannot get a revocation token: $(cat "$token_errors")"
+        rm -f "$token_errors"
+        return 1
+    fi
+    rm -f "$token_errors"
+
+    if ! output=$(STEP_TOKEN="$token" timeout "$CALL_TIMEOUT" \
+        docker exec -e STEP_TOKEN "$STEP_CA_CONTAINER" "${revoke[@]}" 2>&1); then
         log_error "Revocation failed: $output"
         return 1
     fi
@@ -225,30 +313,35 @@ verify_crl() {
     log_info "Verifying CRL update..."
 
     # Download current CRL
-    local crl_file
-    crl_file=$(mktemp)
-    trap 'rm -f "$crl_file"' RETURN
-
-    if ! curl -s "$CRL_ENDPOINT" -o "$crl_file" 2>/dev/null; then
+    local crl_file crl_text
+    if ! crl_file=$(mktemp); then
+        log_warn "Could not create a temporary file for the CRL"
+        return 1
+    fi
+    if ! curl -s --max-time "$CALL_TIMEOUT" "$CRL_ENDPOINT" -o "$crl_file" 2>/dev/null; then
+        rm -f "$crl_file"
         log_warn "Could not download CRL for verification"
         return 1
     fi
 
-    # Convert to text and check for serial
-    local crl_text
-    crl_text=$(openssl crl -in "$crl_file" -inform DER -text -noout 2>/dev/null || true)
-
-    # Normalize serial (remove leading zeros, uppercase)
-    local normalized_serial
-    normalized_serial=$(echo "$serial" | tr '[:lower:]' '[:upper:]' | sed 's/^0*//')
-
-    if echo "$crl_text" | grep -qi "$normalized_serial"; then
-        log_info "✅ Certificate serial $serial found in CRL"
-        return 0
-    else
-        log_warn "Certificate serial $serial not yet visible in CRL (may need refresh)"
+    # Convert to text. An empty CRL lists no serial numbers, something else is no CRL.
+    if ! crl_text=$(openssl crl -in "$crl_file" -inform DER -text -noout 2>/dev/null); then
+        rm -f "$crl_file"
+        log_warn "No valid CRL at $CRL_ENDPOINT"
         return 1
     fi
+    rm -f "$crl_file"
+
+    local listed
+    while read -r listed; do
+        if [[ "$(hex_to_decimal "$listed")" == "$serial" ]]; then
+            log_info "✅ Certificate serial $serial found in CRL"
+            return 0
+        fi
+    done < <(sed -n 's/^ *Serial Number: *\([0-9A-Fa-f]*\).*/\1/p' <<< "$crl_text")
+
+    log_warn "Certificate serial $serial not yet visible in CRL (may need refresh)"
+    return 1
 }
 
 # Parse command line arguments
@@ -324,6 +417,7 @@ main() {
         log_info "Extracted serial from certificate: $SERIAL"
         log_info "Certificate info: $(get_cert_info "$CERT_FILE")"
     fi
+    SERIAL=$(normalize_serial "$SERIAL") || exit 1
 
     # Root check (required for docker exec in some configurations)
     if [[ $EUID -ne 0 && "$DRY_RUN" == false ]]; then

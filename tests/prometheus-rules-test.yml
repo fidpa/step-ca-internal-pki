@@ -1,0 +1,75 @@
+# promtool test for monitoring/prometheus-rules.yml, run by tests/check-examples.sh.
+# @RENEWAL_DAY@ is replaced with one day below RENEWAL_THRESHOLD of the renewal script:
+# the number of days on which the next timer run renews.
+
+rule_files:
+  - prometheus-rules.yml
+
+evaluation_interval: 5m
+
+tests:
+  # A certificate that waits for the nightly renewal is no reason for an alert
+  - name: renewal is due
+    interval: 5m
+    input_series:
+      - series: 'step_ca_cert_days_remaining{type="service",service_name="web"}'
+        values: '@RENEWAL_DAY@x320'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: StepCAServiceCertExpiringSoon
+        exp_alerts: []
+
+  - name: renewal has failed for days
+    interval: 5m
+    input_series:
+      - series: 'step_ca_cert_days_remaining{type="service",service_name="web"}'
+        values: '25x35 24x40'
+    alert_rule_test:
+      - eval_time: 175m
+        alertname: StepCAServiceCertExpiringSoon
+        exp_alerts: []
+      - eval_time: 5h
+        alertname: StepCAServiceCertExpiringSoon
+        exp_alerts:
+          - exp_labels: {severity: warning, type: service, service_name: web}
+            exp_annotations:
+              summary: "Service certificate was not renewed"
+              description: "Certificate web expires in 24 days, automatic renewal should have replaced it at 30 days"
+
+  # Two exporters on one host: the stopped one is noticed although the other one runs
+  - name: one of two exporters has stopped
+    interval: 5m
+    input_series:
+      - series: 'step_ca_scrape_timestamp_seconds{service_name="runs"}'
+        values: '0+300x60'
+      - series: 'step_ca_scrape_timestamp_seconds{service_name="stopped"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: StepCAMetricsStale
+        exp_alerts: []
+      - eval_time: 150m
+        alertname: StepCAMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: warning, service_name: stopped}
+            exp_annotations:
+              summary: "step-ca metrics not updating"
+              description: "Certificate metrics of stopped haven't updated in 2h 30m 0s (>2h threshold)"
+      - eval_time: 150m
+        alertname: StepCAMetricsMissing
+        exp_alerts: []
+
+  - name: no exporter has ever written anything
+    interval: 5m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: StepCAMetricsMissing
+        exp_alerts: []
+      - eval_time: 175m
+        alertname: StepCAMetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "No step-ca metrics"
+              description: "No host reports step-ca certificate metrics. Expiry alerts cannot fire."

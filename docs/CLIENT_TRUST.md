@@ -12,7 +12,7 @@ Install the Root CA certificate on every client so the trust chain validates. Li
 
 - [Overview](#overview)
 - [Prerequisites](#prerequisites)
-- [Quick Install by OS](#quick-install-by-os)
+- [Quick Install by OS](#-quick-install-by-os)
 - [Linux](#linux)
 - [macOS](#macos)
 - [Windows](#windows)
@@ -32,8 +32,8 @@ Install the Root CA certificate on every client so the trust chain validates. Li
 
 | OS | Command | Verification |
 |----|---------|--------------|
-| **Ubuntu/Debian** | `sudo cp root_ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` | `openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt service.crt` |
-| **RHEL/CentOS** | `sudo cp root_ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` | `openssl verify service.crt` |
+| **Ubuntu/Debian** | `sudo cp root_ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` | `openssl verify -untrusted intermediate_ca.crt service.crt` |
+| **RHEL/CentOS** | `sudo cp root_ca.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust` | `openssl verify -untrusted intermediate_ca.crt service.crt` |
 | **macOS** | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain root_ca.crt` | `security verify-cert -c service.crt` |
 | **Windows** | `certutil -addstore -f "ROOT" root_ca.crt` | PowerShell: `Get-ChildItem Cert:\LocalMachine\Root \| Where {$_.Subject -like "*Root CA*"}` |
 | **Firefox** | GUI: Settings → Certificates → Import | CLI: `certutil -A -n "step-ca Root CA" -t "C,," -d sql:$FIREFOX_PROFILE -i root_ca.crt` |
@@ -65,6 +65,11 @@ cat /opt/step-ca/certs/root_ca.crt
 
 Copy this certificate to the client machine (e.g., `/tmp/root_ca.crt`).
 
+The checks with `openssl verify` below also need `/opt/step-ca/certs/intermediate_ca.crt`
+and a service certificate, as `/tmp/intermediate_ca.crt` and `/tmp/service.crt`. Both are
+public and need no installation: servers send the Intermediate CA along with their own
+certificate.
+
 ---
 
 ## Linux
@@ -83,7 +88,7 @@ sudo cp /tmp/root_ca.crt /usr/local/share/ca-certificates/step-ca-root.crt
 sudo update-ca-certificates
 
 # Verify
-openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt /tmp/service.crt
+openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt -untrusted /tmp/intermediate_ca.crt /tmp/service.crt
 ```
 
 **Expected output**: `/tmp/service.crt: OK`
@@ -103,7 +108,7 @@ sudo cp /tmp/root_ca.crt /etc/pki/ca-trust/source/anchors/step-ca-root.crt
 sudo update-ca-trust
 
 # Verify
-openssl verify -CAfile /etc/pki/tls/certs/ca-bundle.crt /tmp/service.crt
+openssl verify -CAfile /etc/pki/tls/certs/ca-bundle.crt -untrusted /tmp/intermediate_ca.crt /tmp/service.crt
 ```
 
 ### Arch Linux
@@ -116,7 +121,7 @@ sudo cp /tmp/root_ca.crt /etc/ca-certificates/trust-source/anchors/step-ca-root.
 sudo trust extract-compat
 
 # Verify
-openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt /tmp/service.crt
+openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt -untrusted /tmp/intermediate_ca.crt /tmp/service.crt
 ```
 
 ---
@@ -482,8 +487,9 @@ end
 ### OpenSSL CLI
 
 ```bash
-# Verify certificate chain
-openssl verify -CAfile /path/to/root_ca.crt /tmp/service.crt
+# Verify certificate chain. The Intermediate CA signed the service certificate, so
+# openssl needs it to get from there to the Root CA.
+openssl verify -CAfile /path/to/root_ca.crt -untrusted /tmp/intermediate_ca.crt /tmp/service.crt
 
 # Expected: /tmp/service.crt: OK
 ```

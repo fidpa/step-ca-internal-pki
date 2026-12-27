@@ -100,7 +100,8 @@ This PKI uses a **two-tier certificate authority (CA)** architecture with an off
 | Aspect | Single-Tier (Root Only) | Two-Tier (Root + Intermediate) |
 |--------|------------------------|-------------------------------|
 | **Root Key Security** | Online, exposed to attacks | Offline, air-gapped |
-| **Compromise Recovery** | Must reissue ALL certificates | Only reissue Intermediate + downstream |
+| **Loss or expiry of the online key** | New trust anchor on every client | Sign a new Intermediate, reissue downstream |
+| **Theft of the online key** | New trust anchor on every client | The same, because there is no working revocation here (see [Intermediate CA Compromise](#intermediate-ca-compromise)); the thief cannot sign further CAs, and the stolen one expires after 5 years at most |
 | **Operational Flexibility** | Root must be online 24/7 | Root only needed for Intermediate renewal |
 | **Compliance** | An always-online Root is a finding in most audits | Two tiers are what PCI DSS, SOC 2 and ISO 27001 audits expect of an internal CA |
 
@@ -229,7 +230,7 @@ See [CLIENT_TRUST.md](CLIENT_TRUST.md) for detailed installation scripts.
 - ✅ Runs as non-root user (`1000:1000`)
 - ✅ `read_only: true` with a tmpfs on `/tmp`; the database lives in a mounted volume, config and secrets are mounted read-only
 - ✅ Docker's default capability set (no `CAP_SYS_ADMIN`)
-- ✅ Bridge network, ports published to the host only (9200, 9643)
+- ✅ Bridge network, port 9643 published on 127.0.0.1 only. `STEP_CA_BIND_ADDRESS` opens it to other machines, past ufw
 
 **Access Control:**
 - ✅ TLS on the CA API (host port 9643)
@@ -238,7 +239,7 @@ See [CLIENT_TRUST.md](CLIENT_TRUST.md) for detailed installation scripts.
 
 **Monitoring:**
 - ✅ Certificate expiry alerts (Prometheus, `monitoring/prometheus-rules.yml`)
-- ✅ Container liveness (`step_ca_container_up`, plus the Docker healthcheck)
+- ✅ Container state including the Docker healthcheck (`step_ca_container_up`)
 - ❌ No CRL monitoring, because this setup produces no working CRL (see the revocation box at the top)
 
 ---
@@ -404,13 +405,21 @@ See [NGINX_TLS.md](NGINX_TLS.md) for detailed configuration.
 
 **Recovery Steps:**
 1. **Immediately**: Stop step-ca container
-2. **Revoke compromised Intermediate CA** (using offline Root CA)
-3. **Issue new Intermediate CA** from Root
-4. **Deploy new Intermediate CA** to step-ca
-5. **Reissue service certificates** (old ones stay valid until they expire; rotate the keys, don't just re-sign them)
-6. **Remove the old Intermediate** from every fullchain file and reload the services that serve it
+2. **Issue new Intermediate CA** from Root, with a new key
+3. **Deploy new Intermediate CA** to step-ca
+4. **Reissue service certificates** (old ones stay valid until they expire; rotate the keys, don't just re-sign them)
+5. **Remove the old Intermediate** from every fullchain file and reload the services that serve it
 
-**Downtime**: 30-60 minutes (clients keep using existing certs)
+Your services now run on the new Intermediate, but **the attacker is not locked out**.
+This setup has no means to revoke an Intermediate CA: every client that trusts the Root
+goes on accepting certificates signed with the stolen key, for any name, until the old
+Intermediate expires (up to 5 years).
+
+6. **Replace the Root CA** and remove the old one from every client. This is the only step
+   that ends the exposure. Follow the recovery of a Root CA compromise above.
+
+**Downtime**: 30-60 minutes for steps 1-5 (clients keep using existing certs), 4-8 hours
+for step 6
 
 ### step-ca Data Loss
 

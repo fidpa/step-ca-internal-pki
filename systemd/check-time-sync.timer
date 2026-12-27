@@ -4,7 +4,8 @@
 # Purpose: Hourly validation of system clock synchronization
 # Critical for PKI: clock drift causes certificate validation failures
 #
-# Installation:
+# Installation (from this directory):
+#   sudo install -m 755 ../monitoring/check-time-sync.sh /usr/local/bin/
 #   sudo cp check-time-sync.service /etc/systemd/system/
 #   sudo cp check-time-sync.timer /etc/systemd/system/
 #   sudo systemctl daemon-reload

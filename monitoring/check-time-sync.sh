@@ -15,11 +15,14 @@
 #   - NTP desynchronization can lead to silent certificate validation failures
 #
 # Configuration:
-#   MAX_OFFSET_SECONDS - Maximum acceptable clock offset (default: 60)
+#   MAX_OFFSET_SECONDS - Maximum acceptable clock offset (default: 60).
+#                        Applied only with chrony: timedatectl and ntpstat report
+#                        whether the clock is synchronized, not by how much it is off.
 #
 # Exit codes:
-#   0 - Time synchronized within acceptable offset
+#   0 - Time synchronized (with chrony: within acceptable offset)
 #   1 - Time NOT synchronized or offset exceeds threshold
+#   2 - Unknown: none of timedatectl, chronyc and ntpstat gave an answer
 
 set -uo pipefail
 
@@ -48,11 +51,14 @@ DESCRIPTION:
     Critical for PKI: clock drift causes certificate validation failures.
 
 ENVIRONMENT VARIABLES:
-    MAX_OFFSET_SECONDS    Maximum acceptable clock offset (default: 60)
+    MAX_OFFSET_SECONDS    Maximum acceptable clock offset (default: 60).
+                          Applied only with chrony: timedatectl and ntpstat report
+                          whether the clock is synchronized, not by how much it is off.
 
 EXIT CODES:
-    0    Time synchronized within acceptable offset
+    0    Time synchronized (with chrony: within acceptable offset)
     1    Time NOT synchronized or offset exceeds threshold
+    2    Unknown: none of timedatectl, chronyc and ntpstat gave an answer
 
 EXAMPLES:
     # Basic check with defaults (60 second threshold)
@@ -74,16 +80,27 @@ EOF
 
 # Check NTP synchronization status
 check_time_sync() {
+    local answered=false offset_checked=false ntp_state tracking
+
     log_info "Checking NTP synchronization (max offset: ${MAX_OFFSET_SECONDS}s)..."
 
     # Method 1: timedatectl (systemd)
     if command -v timedatectl >/dev/null 2>&1; then
-        if ! timedatectl show 2>/dev/null | grep -q "NTPSynchronized=yes"; then
-            log_error "NTP not synchronized (timedatectl reports NTPSynchronized=no)"
-            log_error "Fix: systemctl restart systemd-timesyncd"
-            return 1
-        fi
-        log_info "timedatectl: NTP synchronized"
+        ntp_state=$(timedatectl show 2>/dev/null | sed -n 's/^NTPSynchronized=//p')
+        case "$ntp_state" in
+            yes)
+                answered=true
+                log_info "timedatectl: NTP synchronized"
+                ;;
+            "")
+                log_info "timedatectl: No answer (systemd may not be running here)"
+                ;;
+            *)
+                log_error "NTP not synchronized (timedatectl reports NTPSynchronized=$ntp_state)"
+                log_error "Fix: systemctl restart systemd-timesyncd"
+                return 1
+                ;;
+        esac
     else
         log_info "timedatectl not available, skipping systemd check"
     fi
@@ -91,7 +108,14 @@ check_time_sync() {
     # Method 2: chronyc offset check (if available)
     if command -v chronyc >/dev/null 2>&1; then
         # Get offset in seconds (may be float like 0.000123 or -0.000456)
-        offset_raw=$(chronyc tracking 2>/dev/null | awk '/Last offset/ {print $4}')
+        tracking=$(chronyc tracking 2>/dev/null)
+        offset_raw=$(awk '/Last offset/ {print $4}' <<< "$tracking")
+
+        # An unsynchronized chronyd reports an offset of 0
+        if grep -q '^Leap status.*Not synchronised' <<< "$tracking"; then
+            log_error "NTP not synchronized (chronyc reports leap status 'Not synchronised')"
+            return 1
+        fi
 
         if [[ -z "$offset_raw" ]]; then
             log_info "chronyc: Could not determine offset (chrony may not be running)"
@@ -109,6 +133,8 @@ check_time_sync() {
                 return 1
             fi
 
+            answered=true
+            offset_checked=true
             log_info "chronyc: Clock offset ${offset_raw}s within threshold"
         fi
     else
@@ -121,10 +147,20 @@ check_time_sync() {
             log_error "NTP not synchronized (ntpstat reports unsynchronized)"
             return 1
         fi
+        answered=true
         log_info "ntpstat: NTP synchronized"
     fi
 
-    log_success "Time synchronization OK"
+    if [[ "$answered" == false ]]; then
+        log_error "Cannot tell whether the clock is synchronized: no answer from timedatectl, chronyc or ntpstat"
+        return 2
+    fi
+
+    if [[ "$offset_checked" == true ]]; then
+        log_success "Time synchronization OK"
+    else
+        log_success "Time synchronization OK (offset not measured, MAX_OFFSET_SECONDS not applied)"
+    fi
     return 0
 }
 

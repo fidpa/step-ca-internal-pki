@@ -226,9 +226,21 @@ echo | openssl s_client -connect service.internal:443 -status 2>&1 | grep -i "OC
 
 nginx requires `nginx -s reload` after certificate renewal (cached in memory).
 
-### Solution 1: systemd Timer (Recommended)
+`renew-service-cert.sh` does this itself through `SERVICE_RELOAD_CMD` and rolls back if
+it fails. Set it correctly and you need neither of the two solutions below:
 
-Reload nginx after certificate renewal:
+| nginx runs | `SERVICE_RELOAD_CMD` |
+|------------|----------------------|
+| on the host | `systemctl reload nginx` (default) |
+| in a container that mounts the certificate files | `docker restart <container>` |
+
+The renewal replaces the files by renaming new ones into place. A container that mounts
+single files keeps the old ones until it is restarted, so `nginx -s reload` inside it
+loads the expired certificate again, without an error.
+
+### Solution 1: systemd Timer
+
+For certificates that something else renews. Reload nginx after certificate renewal:
 
 **systemd service** (e.g., `/etc/systemd/system/nginx-reload-after-renewal.service`):
 
@@ -258,13 +270,14 @@ WantedBy=timers.target
 
 ### Solution 2: inotify (Real-time)
 
-Watch certificate file changes with `inotifywait`:
+Watch certificate file changes with `inotifywait`. The renewal script renames files into
+place, which is the event `moved_to`; `close_write` covers tools that write in place:
 
 ```bash
 #!/bin/bash
 # /usr/local/bin/nginx-cert-watcher.sh
 
-inotifywait -m -e modify,create /etc/ssl/step-ca/ |
+inotifywait -m -e moved_to,close_write /etc/ssl/step-ca/ |
 while read -r directory event filename; do
     if [[ "$filename" =~ \.crt$ ]]; then
         echo "[$(date)] Certificate changed: $filename, reloading nginx"
@@ -426,11 +439,11 @@ error_log /var/log/nginx/error.log warn;
 **Analyze TLS usage**:
 
 ```bash
-# Count TLS versions
-awk '{print $NF}' /var/log/nginx/access.log | cut -d'/' -f2 | sort | uniq -c
+# Count TLS versions (last field: TLS=TLSv1.3/TLS_AES_256_GCM_SHA384)
+awk '{print $NF}' /var/log/nginx/access.log | cut -d'/' -f1 | sort | uniq -c
 
 # Count cipher suites
-awk '{print $NF}' /var/log/nginx/access.log | cut -d'/' -f3 | sort | uniq -c
+awk '{print $NF}' /var/log/nginx/access.log | cut -d'/' -f2 | sort | uniq -c
 ```
 
 ---
@@ -481,7 +494,7 @@ curl -I https://service.internal | grep -i strict-transport-security
 See [examples/vaultwarden/nginx.conf](../examples/vaultwarden/nginx.conf)
 
 **Key requirements**:
-- WebSocket support (`/notifications/hub`)
+- WebSocket support (`/notifications/`)
 - Large `client_max_body_size` (128 MB for attachments)
 - Security headers (CSP)
 

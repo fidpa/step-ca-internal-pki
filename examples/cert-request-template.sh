@@ -9,9 +9,18 @@
 # Usage: Customize this template for your service
 #
 # Configuration: Edit the variables below
-#   SERVICE_NAME  - Your service identifier (e.g., "myservice")
-#   DNS_SANS      - DNS Subject Alternative Names
-#   IP_SANS       - IP Subject Alternative Names
+#   SERVICE_NAME       - Your service identifier (e.g., "myservice")
+#   DNS_SANS           - DNS Subject Alternative Names
+#   IP_SANS            - IP Subject Alternative Names
+#   CERT_VALIDITY_DAYS - Lifetime in days
+#   cert_extensions    - X.509 extensions
+#
+# Written to STEP_CA_CERT_DIR:
+#   <service>.crt, <service>.key, <service>-fullchain.crt
+#   <service>.san, <service>.ext - read by renewal/renew-service-cert.sh, so a
+#                                  renewed certificate has the same SANs and
+#                                  extensions; its lifetime is taken from the
+#                                  certificate it replaces
 #
 # Example:
 #   SERVICE_NAME="vaultwarden"
@@ -19,9 +28,6 @@
 #   IP_SANS=("10.0.0.2")
 
 set -uo pipefail
-
-# Serial file locking to prevent race conditions during concurrent requests
-readonly SERIAL_LOCKFILE="/var/lock/step-ca-serial.lock"
 
 # ============================================================================
 # CUSTOMIZE THESE VARIABLES
@@ -48,15 +54,25 @@ declare -a IP_SANS=(
 # CONFIGURATION (usually no need to change)
 # ============================================================================
 
+readonly CERT_VALIDITY_DAYS=90
+
+# Extensions of this certificate. Replace the call with your own lines to deviate
+# from the default (e.g. extendedKeyUsage = serverAuth). Leave out subjectAltName.
+cert_extensions() {
+    default_extensions
+}
+
 readonly STEP_CA_HOME="${STEP_CA_HOME:-/opt/step-ca}"
 readonly STEP_CA_CERT_DIR="${STEP_CA_CERT_DIR:-/etc/ssl/step-ca}"
+# Passphrase of an encrypted Intermediate CA key (ignored if missing or empty)
+readonly STEP_CA_PASSWORD_FILE="${STEP_CA_PASSWORD_FILE:-${STEP_CA_HOME}/secrets/password}"
 
 readonly CA_CERT="${STEP_CA_HOME}/certs/intermediate_ca.crt"
 readonly CA_KEY="${STEP_CA_HOME}/secrets/intermediate_ca_key"
 readonly CA_SERIAL="${STEP_CA_HOME}/certs/intermediate_ca.srl"
 readonly ROOT_CA="${STEP_CA_HOME}/certs/root_ca.crt"
 
-readonly CERT_VALIDITY_DAYS=90
+readonly TARGET_BASE="${STEP_CA_CERT_DIR}/${SERVICE_NAME}"
 
 # Temporary directory
 TMPDIR=""
@@ -94,9 +110,103 @@ cleanup() {
     if [[ -n "$TMPDIR" && -d "$TMPDIR" ]]; then
         rm -rf "$TMPDIR"
     fi
+    rm -f "${STAGED_FILES[@]}"
 }
 
+STAGED_FILES=()
 trap cleanup EXIT
+
+# --- BEGIN shared block (identical in renewal/renew-service-cert.sh and
+# examples/cert-request-template.sh, enforced by tests/consistency.bats) ---
+
+# Extensions of a service certificate, used when no <service>.ext exists.
+# Note: keyEncipherment is left out - it's RSA-specific; ECDSA uses digitalSignature only
+default_extensions() {
+    cat << 'EOFEXT'
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth, clientAuth
+EOFEXT
+}
+
+# Targets of which a backup was taken in this run
+declare -A BACKED_UP=()
+
+# Copy a file next to its target as <target>.new and compare the content: cp can
+# leave a truncated file behind on a full disk. An existing target passes on its
+# owner, group and mode, so a service that reads its key as non-root keeps access.
+stage_file() {
+    local source="$1" target="$2" default_mode="$3"
+
+    STAGED_FILES+=("${target}.new" "${target}.bak.new")
+    install -m 600 "$source" "${target}.new" || return 1
+    cmp -s "$source" "${target}.new" || return 1
+    if [[ -e "$target" ]]; then
+        cp --attributes-only --preserve=mode,ownership "$target" "${target}.new" || return 1
+    else
+        chmod "$default_mode" "${target}.new" || return 1
+    fi
+}
+
+# Keep the current file as <target>.bak. The previous backup is replaced only
+# once the new one is complete.
+backup_file() {
+    local target="$1"
+
+    [[ -e "$target" ]] || return 0
+    cp -p "$target" "${target}.bak.new" || return 1
+    cmp -s "$target" "${target}.bak.new" || return 1
+    mv -f "${target}.bak.new" "${target}.bak" || return 1
+    BACKED_UP["$target"]=1
+}
+
+# Put the previous files back. A rename needs no free disk space.
+restore_files() {
+    local target rc=0
+
+    for target in "$@"; do
+        if [[ -n "${BACKED_UP[$target]:-}" ]]; then
+            mv -f "${target}.bak" "$target" || rc=1
+        else
+            rm -f "$target" || rc=1
+        fi
+    done
+    return "$rc"
+}
+
+# Usage: deploy_files <source> <target> <default mode> [<source> <target> <mode> ...]
+# Nothing is replaced until every new file and every backup is complete on disk.
+# rename(2) is atomic per file, not for the group: if one rename fails, the files
+# already replaced are put back. Signals are ignored for the renames.
+deploy_files() {
+    local -a targets=() replaced=()
+    local target
+
+    while [[ $# -ge 3 ]]; do
+        stage_file "$1" "$2" "$3" || return 1
+        targets+=("$2")
+        shift 3
+    done
+    sync "${targets[@]/%/.new}" || return 1
+    for target in "${targets[@]}"; do
+        backup_file "$target" || return 1
+    done
+
+    trap '' HUP INT TERM
+    for target in "${targets[@]}"; do
+        if ! mv -f "${target}.new" "$target"; then
+            [[ ${#replaced[@]} -eq 0 ]] || restore_files "${replaced[@]}"
+            trap - HUP INT TERM
+            return 1
+        fi
+        replaced+=("$target")
+    done
+    trap - HUP INT TERM
+}
+
+# --- END shared block ---
 
 # ============================================================================
 # PRE-FLIGHT CHECKS
@@ -130,7 +240,10 @@ fi
 # Create certificate directory if it doesn't exist
 if [[ ! -d "$STEP_CA_CERT_DIR" ]]; then
     log "Creating certificate directory: $STEP_CA_CERT_DIR"
-    mkdir -p "$STEP_CA_CERT_DIR"
+    if ! mkdir -p "$STEP_CA_CERT_DIR"; then
+        error "Cannot create certificate directory: $STEP_CA_CERT_DIR"
+        exit 1
+    fi
     chmod 755 "$STEP_CA_CERT_DIR"
 fi
 
@@ -143,17 +256,20 @@ log "DNS SANs: ${DNS_SANS[*]}"
 log "IP SANs: ${IP_SANS[*]}"
 
 # Create secure temp directory
-TMPDIR=$(mktemp -d -p /tmp step-ca-cert-request.XXXXXX)
+if ! TMPDIR=$(mktemp -d -p /tmp step-ca-cert-request.XXXXXX); then
+    error "Cannot create a temporary directory in /tmp"
+    exit 1
+fi
 chmod 700 "$TMPDIR"
 
 # Build SAN configuration
-SAN_CONFIG=""
 for i in "${!DNS_SANS[@]}"; do
-    SAN_CONFIG+="DNS.$((i+1)) = ${DNS_SANS[$i]}\n"
-done
+    echo "DNS.$((i+1)) = ${DNS_SANS[$i]}"
+done > "$TMPDIR/service.san"
 for i in "${!IP_SANS[@]}"; do
-    SAN_CONFIG+="IP.$((i+1)) = ${IP_SANS[$i]}\n"
-done
+    echo "IP.$((i+1)) = ${IP_SANS[$i]}"
+done >> "$TMPDIR/service.san"
+cert_extensions > "$TMPDIR/service.ext"
 
 # Create CSR configuration
 log "Creating CSR configuration..."
@@ -172,7 +288,7 @@ CN = ${SERVICE_NAME}
 subjectAltName = @alt_names
 
 [alt_names]
-$(echo -e "$SAN_CONFIG")
+$(cat "$TMPDIR/service.san")
 EOF
 
 # Generate private key
@@ -191,63 +307,56 @@ if ! openssl req -new -key "$TMPDIR/key.pem" -out "$TMPDIR/csr.pem" -config "$TM
 fi
 
 # Create signing extensions
-# Note: keyEncipherment removed - it's RSA-specific; ECDSA uses digitalSignature only
 cat > "$TMPDIR/ext.cnf" << EOF
 [v3_ca]
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always,issuer
-basicConstraints = critical, CA:FALSE
-keyUsage = critical, digitalSignature
-extendedKeyUsage = serverAuth, clientAuth
+$(cat "$TMPDIR/service.ext")
 subjectAltName = @alt_names
 
 [alt_names]
-$(echo -e "$SAN_CONFIG")
+$(cat "$TMPDIR/service.san")
 EOF
+
+# An encrypted CA key needs its passphrase. Without a password file openssl asks for it.
+CA_KEY_PASS=()
+if [[ -s "$STEP_CA_PASSWORD_FILE" ]]; then
+    CA_KEY_PASS=(-passin "file:${STEP_CA_PASSWORD_FILE}")
+fi
+
+# One signer at a time, so that no serial number is handed out twice. The lock is
+# taken on the CA key itself, for the reasons given in renewal/renew-service-cert.sh.
+if ! exec 200< "$CA_KEY"; then
+    error "Cannot read Intermediate CA key: $CA_KEY"
+    exit 1
+fi
+if ! flock -x -w 60 200; then
+    error "Another run is signing with the Intermediate CA (timeout after 60s)"
+    exit 1
+fi
 
 # Sign certificate with Intermediate CA
 # Note: -CAserial uses explicit path (avoids CWD write issues)
-# flock ensures serial number is not duplicated during concurrent requests
-#
-# Keep the lockfile world-writable: /var/lock is tmpfs (cleared on reboot) and
-# the first process to recreate it owns it. In multi-user setups (e.g. remote
-# signing over SSH as a non-root user) a root-owned 0644 lockfile would lock
-# every other signer out.
-touch "$SERIAL_LOCKFILE" 2>/dev/null || true
-chmod 666 "$SERIAL_LOCKFILE" 2>/dev/null || true
-
 # Signing stderr stays visible on purpose: suppressing it hides the actual
 # CA error (bad extfile, unreadable key, serial trouble) behind a generic message
 log "Signing certificate with Intermediate CA..."
-(
-    if ! flock -x -w 60 200; then
-        error "Failed to acquire serial file lock (timeout after 60s)"
-        exit 1
-    fi
-
-    if ! openssl x509 -req \
-        -in "$TMPDIR/csr.pem" \
-        -CA "$CA_CERT" \
-        -CAkey "$CA_KEY" \
-        -CAserial "$CA_SERIAL" -CAcreateserial \
-        -out "$TMPDIR/cert.pem" \
-        -days "$CERT_VALIDITY_DAYS" \
-        -sha256 \
-        -extfile "$TMPDIR/ext.cnf" \
-        -extensions v3_ca; then
-        error "Failed to sign certificate"
-        exit 1
-    fi
-) 200>"$SERIAL_LOCKFILE"
-
-# Check if subshell failed
-if [[ ! -f "$TMPDIR/cert.pem" ]]; then
-    error "Certificate signing failed (check previous errors)"
+if ! openssl x509 -req \
+    -in "$TMPDIR/csr.pem" \
+    -CA "$CA_CERT" \
+    -CAkey "$CA_KEY" "${CA_KEY_PASS[@]}" \
+    -CAserial "$CA_SERIAL" -CAcreateserial \
+    -out "$TMPDIR/cert.pem" \
+    -days "$CERT_VALIDITY_DAYS" \
+    -sha256 \
+    -extfile "$TMPDIR/ext.cnf" \
+    -extensions v3_ca; then
+    error "Failed to sign certificate (check previous errors)"
     exit 1
 fi
 
 # Create fullchain (cert + intermediate)
-cat "$TMPDIR/cert.pem" "$CA_CERT" > "$TMPDIR/fullchain.pem"
+if ! cat "$TMPDIR/cert.pem" "$CA_CERT" > "$TMPDIR/fullchain.pem"; then
+    error "Failed to create fullchain"
+    exit 1
+fi
 
 # Verify certificate
 log "Verifying certificate chain..."
@@ -256,63 +365,30 @@ if ! openssl verify -CAfile "$ROOT_CA" -untrusted "$CA_CERT" "$TMPDIR/cert.pem" 
     exit 1
 fi
 
-# Atomic deployment: Stage with .new suffix, then atomic mv
-# This prevents partial deployment if interrupted mid-operation
-log "Deploying certificate (atomic)..."
-cp "$TMPDIR/cert.pem" "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt.new"
-cp "$TMPDIR/key.pem" "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key.new"
-cp "$TMPDIR/fullchain.pem" "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt.new"
-
-# Verify all .new files exist before swap
-if [[ ! -f "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt.new" ]] || \
-   [[ ! -f "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key.new" ]] || \
-   [[ ! -f "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt.new" ]]; then
-    error "Staging failed - aborting deployment"
-    rm -f "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt.new" \
-          "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key.new" \
-          "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt.new"
+# The .san and .ext files are required for auto-renewal
+log "Deploying certificate..."
+if ! deploy_files \
+    "$TMPDIR/cert.pem" "${TARGET_BASE}.crt" 644 \
+    "$TMPDIR/key.pem" "${TARGET_BASE}.key" 600 \
+    "$TMPDIR/fullchain.pem" "${TARGET_BASE}-fullchain.crt" 644 \
+    "$TMPDIR/service.san" "${TARGET_BASE}.san" 644 \
+    "$TMPDIR/service.ext" "${TARGET_BASE}.ext" 644; then
+    error "Deployment failed (disk full?) - existing files stay in place"
     exit 1
 fi
-
-# Set permissions before atomic swap
-chmod 644 "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt.new"
-chmod 644 "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt.new"
-chmod 600 "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key.new"
-
-# Cleanup function for partial deployment failure
-cleanup_partial_deployment() {
-    error "Deployment interrupted - cleaning up .new files"
-    rm -f "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt.new" \
-          "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key.new" \
-          "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt.new"
-}
-trap cleanup_partial_deployment EXIT
-
-# Atomic swap (POSIX rename(2) - all or nothing per file)
-mv "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt.new" "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt"
-mv "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key.new" "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key"
-mv "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt.new" "${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt"
-
-# Success - restore original cleanup trap
-trap cleanup EXIT
+exec 200<&-
 log "Certificate deployment successful"
 
-# Create SAN configuration file (required for auto-renewal)
-log "Creating SAN configuration file for auto-renewal..."
-cat > "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.san" << EOF
-$(echo -e "$SAN_CONFIG")
-EOF
-chmod 644 "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.san"
-
 log "Certificate issued successfully!"
-log "Certificate: ${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt"
-log "Private key: ${STEP_CA_CERT_DIR}/${SERVICE_NAME}.key"
-log "Full chain: ${STEP_CA_CERT_DIR}/${SERVICE_NAME}-fullchain.crt"
+log "Certificate: ${TARGET_BASE}.crt"
+log "Private key: ${TARGET_BASE}.key"
+log "Full chain: ${TARGET_BASE}-fullchain.crt"
+log "Renewal configuration: ${TARGET_BASE}.san, ${TARGET_BASE}.ext"
 log "Valid for: ${CERT_VALIDITY_DAYS} days"
 
 # Display certificate details
 log "Certificate details:"
-openssl x509 -in "${STEP_CA_CERT_DIR}/${SERVICE_NAME}.crt" -noout -text | \
+openssl x509 -in "${TARGET_BASE}.crt" -noout -text | \
     grep -A 2 "Subject Alternative Name:"
 
 log "Done! Remember to:"

@@ -273,40 +273,21 @@ echo | openssl s_client -connect myservice.internal:443 -servername myservice.in
 
 ### Auto-Renewal Setup
 
-**Service** (`/etc/systemd/system/step-ca-renew-myservice.service`):
+Install the renewal script and the unit templates as described in
+[SETUP.md, Phase 5](../../docs/SETUP.md#phase-5-set-up-auto-renewal), as
+`step-ca-renew-myservice.service` and `step-ca-renew-myservice.timer`. Set in the
+service:
 
 ```ini
-[Unit]
-Description=Renew myservice step-ca Certificate
-After=network.target
-
-[Service]
-Type=oneshot
 Environment="SERVICE_NAME=myservice"
-Environment="STEP_CA_HOME=/opt/step-ca"
-Environment="STEP_CA_CERT_DIR=/etc/ssl/step-ca"
-Environment="RENEWAL_THRESHOLD=30"
-Environment="SERVICE_RELOAD_CMD=docker exec myservice-nginx nginx -s reload"
-# Or for standalone: Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
-ExecStart=/usr/local/bin/renew-service-cert.sh
-User=root
+# Option A, nginx in a container:
+Environment="SERVICE_RELOAD_CMD=docker restart myservice-nginx"
+# Option B, nginx on the host:
+# Environment="SERVICE_RELOAD_CMD=systemctl reload nginx"
 ```
 
-**Timer** (`/etc/systemd/system/step-ca-renew-myservice.timer`):
-
-```ini
-[Unit]
-Description=Renew myservice Certificate Timer
-
-[Timer]
-OnCalendar=*-*-* 04:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable:
+A container has to restart: it mounts the certificate files one by one, and after a
+renewal `nginx -s reload` would load the old ones again.
 
 ```bash
 sudo systemctl daemon-reload
@@ -324,11 +305,16 @@ sudo systemctl enable --now step-ca-renew-myservice.timer
 sudo tee /etc/systemd/system/step-ca-exporter-myservice.service << 'EOF'
 [Unit]
 Description=step-ca myservice Certificate Exporter
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 Environment="SERVICE_NAME=myservice"
 Environment="OUTPUT_FILE=/var/lib/node_exporter/textfile_collector/step_ca_myservice.prom"
+# On a host with several exporter units, add to all but one (monitoring/README.md):
+# Environment="EXPORT_CA_METRICS=false"
+# Environment="EXPORT_CONTAINER_METRIC=false"
+TimeoutStartSec=60
 ExecStart=/usr/local/bin/cert-exporter.sh
 User=root
 EOF
@@ -440,9 +426,10 @@ sudo ufw allow 443/tcp
 
 **Fix**:
 ```bash
-# Verify certificate and key match
-openssl x509 -noout -modulus -in /etc/ssl/step-ca/myservice.crt | md5sum
-openssl rsa -noout -modulus -in /etc/ssl/step-ca/myservice.key | md5sum
+# Verify certificate and key match. Compare the public keys: the keys are ECDSA and
+# have no modulus.
+openssl x509 -noout -pubkey -in /etc/ssl/step-ca/myservice.crt | sha256sum
+sudo openssl pkey -pubout -in /etc/ssl/step-ca/myservice.key | sha256sum
 # Both should output the same hash
 
 # Check permissions

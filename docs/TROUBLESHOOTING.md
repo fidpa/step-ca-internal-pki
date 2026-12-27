@@ -31,7 +31,7 @@ Every entry is symptom, cause, fix. The four that come up most: certificate veri
 | `certificate is valid for X, not Y` | Wrong SANs configured | [Wrong SANs](#wrong-sans-in-certificate) |
 | Container won't start | Port conflicts or permissions | [Container Not Starting](#container-not-starting) |
 | `error reading /home/step/secrets/password` | Empty `password` file missing | [Container Restart-Loop](#container-restart-loop-with-password-error) |
-| Container `health: starting` forever | Healthcheck needs `step ca bootstrap` | [Health Check Stuck](#container-health-check-stuck-starting-but-service-is-up) |
+| Container `(unhealthy)`, service answers | Healthcheck of an old stack file lacks the CA URL | [Container Is "unhealthy"](#container-is-unhealthy-but-service-is-up) |
 | Health check fails | Container not listening | [Health Check Fails](#health-check-fails) |
 | nginx won't start | Certificate file missing/wrong permissions | [nginx Won't Start](#nginx-wont-start) |
 | Metrics not updating | Exporter timer disabled | [Metrics Not Updating](#metrics-not-updating) |
@@ -145,15 +145,34 @@ docker logs step-ca
 
 **Solutions:**
 ```bash
-# Port conflicts - change the published ports in /opt/step-ca/step-ca-stack.yml
-# Default: 9200 (HTTP-01), 9643 (HTTPS)
-# Change to: 9080, 9443 if conflicts exist
+# Port conflict on 9643 - set another host port in /opt/step-ca/.env, then up -d again
+# STEP_CA_PORT=8643
 
 # Permission errors
 sudo chown -R 1000:1000 /opt/step-ca/{certs,secrets,config,db}
 
 # Validate ca.json
 jq . /opt/step-ca/config/ca.json
+```
+
+---
+
+### Container Restart-Loop: `there is no ca.json config file`
+
+**Symptom:**
+```bash
+docker logs step-ca
+# failed loading context configuration: open /home/step/config/defaults.json failed: permission denied
+# there is no ca.json config file; please run step ca init
+```
+
+**Cause**: `ca.json` is usually there, but the container runs as UID 1000 and cannot read
+a directory that belongs to root.
+
+**Solution:**
+```bash
+sudo chown -R 1000:1000 /opt/step-ca
+docker restart step-ca
 ```
 
 ---
@@ -207,25 +226,24 @@ sudo ufw status | grep 9643
 
 ---
 
-### Container Health Check Stuck "starting" (but service is up)
+### Container Is "unhealthy" (but service is up)
 
-**Symptom:** `docker ps` shows `(health: starting)` indefinitely, but `curl -k https://localhost:9643/health` returns `{"status":"ok"}`.
+**Symptom:** `docker ps` shows `(unhealthy)` about two minutes after the start, but `curl -k https://localhost:9643/health` returns `{"status":"ok"}`. `docker compose up --wait` fails, and the exporter reports `step_ca_container_up 0`.
 
-**Cause**: The default healthcheck (`step ca health`) needs `step ca bootstrap` to have run inside the container to register the CA URL + fingerprint. For installations using the OpenSSL signing workflow (no bootstrap), the healthcheck stays in "starting" but is harmless.
+**Cause**: The stack file of v1.3.9 and earlier calls `step ca health` without a CA URL. `step` then looks for a `defaults.json`, which this setup does not have, and the check fails no matter how the CA is doing. `docker inspect --format '{{json .State.Health.Log}}' step-ca` shows `requires the '--ca-url' flag`.
 
-**Solutions** (pick one):
+**Solution**: Take over the `healthcheck:` block from the current `config/step-ca-stack.yml` and recreate the container:
+
+```yaml
+healthcheck:
+  test: ["CMD", "step", "ca", "health", "--ca-url", "https://localhost:9443", "--root", "/home/step/certs/root_ca.crt"]
+```
 
 ```bash
-# Option A: Bootstrap step inside the container (one-time)
-ROOT_FINGERPRINT=$(step certificate fingerprint /opt/step-ca/certs/root_ca.crt)
-docker exec step-ca step ca bootstrap \
-    --ca-url https://localhost:9443 \
-    --fingerprint "$ROOT_FINGERPRINT"
-
-# Option B: Override the healthcheck with a simpler curl in docker-compose.yml:
-# healthcheck:
-#   test: ["CMD-SHELL", "wget --no-check-certificate -qO- https://localhost:9443/health || exit 1"]
+cd /opt/step-ca && docker compose -f step-ca-stack.yml up -d --wait
 ```
+
+If it still fails with a certificate error, `localhost` is missing under `dnsNames` in `ca.json`.
 
 ---
 
@@ -550,7 +568,8 @@ ls -ln /opt/step-ca/
 
 There is no CRL step: certificates signed the OpenSSL way are not in step-ca's
 database and cannot be revoked. The old Intermediate stays valid until it
-expires.
+expires, and whoever has its key can issue certificates that your clients trust.
+Only replacing the Root CA on every client ends that.
 
 **Full Recovery Guide**: See [ARCHITECTURE.md § Disaster Recovery - Intermediate CA Compromise](ARCHITECTURE.md#intermediate-ca-compromise)
 
@@ -574,7 +593,7 @@ openssl verify -CAfile root.crt -untrusted intermediate.crt cert.crt
 
 # Container operations
 docker logs step-ca
-docker exec -it step-ca step ca health
+docker exec step-ca step ca health --ca-url https://localhost:9443 --root /home/step/certs/root_ca.crt
 
 # systemd debugging
 systemctl status step-ca-renew-myservice.timer

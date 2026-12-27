@@ -12,9 +12,9 @@ Battle-tested scripts for the three offline-touching operations in the PKI lifec
 
 All three scripts share the same defensive patterns:
 
-- **Air-gap verification** — `create-root-ca.sh` and `sign-intermediate-ca.sh` ping public hosts and **refuse to run** if any network is reachable.
+- **Air-gap verification** — `create-root-ca.sh` and `sign-intermediate-ca.sh` try to reach public hosts with `ping`, `curl` and a plain TCP connection. They **refuse to run** if any of them answers, or if none of the tools is there to check.
 - **Cross-platform secure delete** — `shred` (Linux) → `gshred` (macOS coreutils) → `rm -P` (BSD fallback)
-- **Cleanup trap** — Decrypted private keys are always shredded on script exit, including errors and Ctrl+C
+- **Cleanup trap** — Decrypted private keys are shredded and removed on script exit, including errors and Ctrl+C. If shredding fails, the script ends with an error and names the file. Only `kill -9` and a power loss get past the trap
 - **Verify after encrypt** — After GPG-encrypting the Root key, the script immediately decrypts to confirm the passphrase
 - **SHA256 checksums** — Generated for integrity verification across USB transport
 - **No emails, no telemetry, no network** — Scripts are inert on the offline machine
@@ -54,7 +54,9 @@ All three scripts share the same defensive patterns:
 brew install step gnupg coreutils
 
 # Linux (Debian/Ubuntu):
-sudo apt install step-cli gnupg coreutils
+sudo apt install gnupg coreutils
+# step CLI is not in the Debian and Ubuntu repositories. Install it from Smallstep:
+# https://smallstep.com/docs/step-cli/installation
 ```
 
 > **Why coreutils on macOS?** macOS ships BSD `rm -P` (3-pass overwrite). GNU `gshred` (10-pass) is stronger and is installed by Homebrew's `coreutils` package.
@@ -84,11 +86,14 @@ INTERMEDIATE_C="DE" \
 
 # Custom USB mount point:
 USB_MOUNT="/Volumes/MyUSB" ./scripts/sign-intermediate-ca.sh
+
+# Root key on a drive of its own, so that the transport drive never carries it:
+USB_MOUNT="/Volumes/Transport" ROOT_KEY_DIR="/Volumes/RootKey" ./scripts/sign-intermediate-ca.sh
 ```
 
 ## Security Notes
 
-- **The Root CA private key (`root_ca.key.gpg`) MUST never touch the production server.** The sign script reads it from USB only on the air-gapped machine.
+- **The Root CA private key (`root_ca.key.gpg`) MUST never touch the production server.** Use two USB drives: the key drive stays with the air-gapped machine, the transport drive carries `root_ca.crt`, the CSR and the signed certificate. `sign-intermediate-ca.sh` takes the key from `ROOT_KEY_DIR` and warns if it finds it on the transport drive, because that drive goes on to the server.
 - **3-2-1 backup rule** for the encrypted Root key: 3 copies, 2 different media, 1 offsite.
 - **Passphrase stored separately** from the encrypted file (password manager, NOT on the USB stick).
 - **Filesystem permissions matter**: Scripts set `chmod 600` on private keys, `chmod 700` on work dirs. If the file is read by `step-ca` running in a Docker container, ownership must match the container's user (default `1000:1000`).

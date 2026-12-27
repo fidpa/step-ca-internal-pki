@@ -14,6 +14,118 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Grafana dashboard templates for certificate expiry visualization
 - mTLS examples for service-to-service authentication
 
+## [1.4.0] - 2026-12-27: Renewal works under the shipped systemd unit and a test suite covers the scripts
+
+### Upgrade notes
+
+Copies of the scripts and units on your hosts do not change by themselves:
+
+- **Renewal**: replace `/usr/local/bin/renew-service-cert.sh`. With the unit template of
+  v1.3.9 the old script cannot renew anything (see Fixed). Replace it on every host that
+  signs with the same CA key at the same time as your copies of
+  `cert-request-template.sh`: old and new versions do not see each other's lock.
+- **Exporter and stack file**: update both together. `step_ca_container_up` is now 0 for
+  an unhealthy container, and the health check of the old stack file always fails.
+- **Stack file**: step-ca listens on 127.0.0.1 unless `STEP_CA_BIND_ADDRESS` is set.
+  Port 9200 is gone, nothing ever listened there.
+- **Containers with mounted certificate files**: `SERVICE_RELOAD_CMD` has to be
+  `docker restart <container>`.
+- **Backups**: archives written by the script in `docs/BACKUP.md` were readable for every
+  local user. The guide has two commands that close them.
+- **`RENEWAL_THRESHOLD`** with a unit such as `30d` is now an error.
+- **Failure hook**: the new units call `step-ca-failure-notify@.service`. Install that
+  template with your notification command; the old `step-ca-renew-failure-notify.service`
+  is no longer called.
+
+### Security
+
+- **Backups of the CA key are readable for root only.** The script in `docs/BACKUP.md` set
+  neither umask nor mode, so the archive with the unencrypted Intermediate CA key was
+  world-readable, although the guide promised `chmod 600`.
+- **The CA is published on 127.0.0.1.** `docs/ARCHITECTURE.md` said "host only" while the
+  stack file opened the ports on all interfaces, past ufw.
+- **The lock for signing can no longer be blocked by other users.** It was a
+  world-writable file in `/var/lock`; whoever created it first locked root out of every
+  renewal. The lock is now taken on the CA key itself.
+- **The Root key stays off the transport drive.** `sign-intermediate-ca.sh` takes it from
+  `ROOT_KEY_DIR` and warns if it lies on the drive that goes on to the CA host. The
+  printed next steps use two drives.
+- **A failed wipe of the Root key is an error.** Both offline scripts reported "securely
+  deleted" whether or not `shred` had worked. The file is now removed as well, instead of
+  staying behind full of zeros, and Ctrl+C or SIGTERM wipe it and end with 130 or 143.
+- **The air-gap check needs something to check with.** Without `ping` and `curl` it passed
+  on any network. It now also tries a TCP connection and refuses to run if it has no tool.
+- **The guides no longer play down a stolen Intermediate key.** A new Intermediate does not
+  lock the attacker out; without revocation only a new Root on every client does.
+- **The Nextcloud example does not start with the password `changeme`** any more, and its
+  nginx no longer mounts the Nextcloud data.
+- **`NoNewPrivileges` in the renewal unit**, and no write access to `/var/log`.
+
+### Added
+
+- **Test suite** in `tests/`, run by the CI on Debian 12 and 13: the scripts in containers
+  without network, the scripts from `docs/BACKUP.md`, the compose and nginx files, the
+  alert rules, the step-ca stack and a real revocation. `tests/run.sh` runs it locally.
+- `STEP_CA_PASSWORD_FILE`: renewal and request template read the passphrase of an
+  encrypted CA key. The setup guide recommended encrypting it, and renewal then failed.
+- `CERT_VALIDITY_DAYS` and `SERVICE_RELOAD_TIMEOUT` for `renew-service-cert.sh`.
+- `EXPORT_CA_METRICS` for `cert-exporter.sh`, for hosts with one exporter per service.
+- `STEP_CA_BIND_ADDRESS`, `STEP_CA_PORT`, `STEP_CA_HOME` and `STEP_CA_CONTAINER` for the
+  stack file, so that a second instance can run for tests.
+- `STEP_CA_PROVISIONER` and `STEP_CA_PROVISIONER_PASSWORD_FILE` for `revoke-cert.sh`.
+- Alert `StepCAMetricsMissing` for the case that no exporter reports anything.
+
+### Changed
+
+- **`step-ca-renew-failure-notify.service.template` is now
+  `step-ca-failure-notify@.service.template`.** One file serves renewal, time check,
+  exporter and backup, and the message names the failed unit. `OnFailure=` is active in
+  the units instead of commented out.
+- `StepCAServiceCertExpiringSoon` fires below 25 days instead of 30, where it announced
+  every regular renewal.
+- `step_ca_scrape_timestamp_seconds` carries the label `service_name`.
+- `check-time-sync.sh` exits with 2 if no tool could tell whether the clock is
+  synchronized. It used to report "OK".
+- The images in the examples are pinned to full versions.
+- A release is published only after the Lint workflow is green for the same commit.
+
+### Fixed
+
+- **Renewal works under the shipped systemd unit.** `ProtectSystem=strict` made the lock
+  file in `/var/lock` read-only, so every renewal that was due failed. It went unnoticed
+  until the 30-day mark, because a run with nothing to do succeeded.
+- **A full disk no longer destroys certificate, key and backup.** The script checked only
+  that the new files existed, replaced good files with empty ones and reported success.
+- **An interrupted deployment repairs itself.** The next run notices that certificate, key
+  and fullchain do not belong together and renews, instead of waiting for the threshold.
+- **Owner, group and mode of the key survive a renewal**, as do lifetime and extensions
+  set in the request template.
+- **A hanging reload command** fails after two minutes and rolls back, instead of blocking
+  all later runs.
+- **`docker restart` instead of `nginx -s reload`** in the Vaultwarden and generic guides:
+  the container kept serving the old certificate until it expired.
+- **`cert-exporter.sh` fails if it cannot write its metrics**, keeps the previous file,
+  and escapes CA names with quotes, commas or umlauts, which made node_exporter discard
+  the whole file.
+- **`revoke-cert.sh` revokes.** `--cert` passed the serial number in a form step-ca
+  rejects, the reason never arrived as reason code, no password could be entered, and a
+  successful run ended with exit code 1.
+- **The health check of the stack works**; it lacked the CA URL and always failed.
+- **`generate-intermediate-csr.sh`** can run twice, asks before it replaces a key it is not
+  allowed to see, and handles umlauts in names.
+- **`create-root-ca.sh`** creates RSA keys and runs without `sha256sum`;
+  **`sign-intermediate-ca.sh`** uses `/mnt/usb` on Linux, as documented.
+- **The Vaultwarden example starts.** nginx refused its configuration, and nobody could
+  create the first account.
+- **The backup commands of the examples** archived an empty volume.
+- **`docs/SETUP.md` leads to a running container** (ownership of `/opt/step-ca`) and no
+  longer overwrites your SANs with example values. The quick start in `README.md` has the
+  steps that were missing.
+- **Recovery and checks in the guides work as written**: restore from the paper backup,
+  monthly restore test, offsite sync that emptied the remote side together with the local
+  one, chain check in `docs/CLIENT_TRUST.md`, key check for ECDSA, certificate watcher and
+  TLS statistics in `docs/NGINX_TLS.md`, installation of the time check and of step CLI.
+
 ## [1.3.9] - 2026-08-30: Documented commands run and the guides match the code
 
 ### Security
@@ -637,7 +749,8 @@ the missing tags retroactively - a tag push triggers .github/workflows/release.y
 and would publish a release for a version that never shipped.
 -->
 
-[Unreleased]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.9...HEAD
+[Unreleased]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.9...v1.4.0
 [1.3.9]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.8...v1.3.9
 [1.3.8]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.7...v1.3.8
 [1.3.7]: https://github.com/fidpa/step-ca-internal-pki/compare/v1.3.6...v1.3.7

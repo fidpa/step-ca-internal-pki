@@ -42,13 +42,13 @@ examples/
 # 1. Copy and customize the template
 cp cert-request-template.sh /tmp/myservice-cert.sh
 
-# 2. Edit DNS_SANS and IP_SANS for your service
+# 2. Edit SERVICE_NAME, DNS_SANS and IP_SANS for your service
 nano /tmp/myservice-cert.sh
 
 # 3. Run as root
 sudo /tmp/myservice-cert.sh
 
-# Output: /etc/ssl/step-ca/myservice.{crt,key,fullchain.crt}
+# Output: /etc/ssl/step-ca/myservice{.crt,.key,-fullchain.crt,.san,.ext}
 ```
 
 ### Using Service Examples
@@ -61,7 +61,13 @@ cd examples/vaultwarden/
 cat README.md
 
 # Request certificate first
-sudo ../cert-request-template.sh  # Edit DNS_SANS first!
+cp ../cert-request-template.sh /tmp/vaultwarden-cert.sh
+nano /tmp/vaultwarden-cert.sh  # Set SERVICE_NAME, DNS_SANS and IP_SANS
+sudo /tmp/vaultwarden-cert.sh
+
+# Nextcloud and Vaultwarden: set the passwords
+cp example.env .env
+nano .env
 
 # Deploy
 docker compose up -d

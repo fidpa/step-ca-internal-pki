@@ -190,41 +190,18 @@ Access Portainer settings: **Settings** → **General**
 
 ### Auto-Renewal Setup
 
-Create systemd service for Portainer certificate renewal:
-
-**Service** (`/etc/systemd/system/step-ca-renew-portainer.service`):
+Install the renewal script and the unit templates as described in
+[SETUP.md, Phase 5](../../docs/SETUP.md#phase-5-set-up-auto-renewal), as
+`step-ca-renew-portainer.service` and `step-ca-renew-portainer.timer`. Set in the
+service:
 
 ```ini
-[Unit]
-Description=Renew Portainer step-ca Certificate
-After=network.target
-
-[Service]
-Type=oneshot
 Environment="SERVICE_NAME=portainer"
-Environment="STEP_CA_HOME=/opt/step-ca"
-Environment="STEP_CA_CERT_DIR=/etc/ssl/step-ca"
-Environment="RENEWAL_THRESHOLD=30"
-Environment="SERVICE_RELOAD_CMD=docker compose -f /path/to/portainer/docker-compose.yml restart nginx"
-ExecStart=/usr/local/bin/renew-service-cert.sh
-User=root
+Environment="SERVICE_RELOAD_CMD=docker restart portainer-nginx"
 ```
 
-**Timer** (`/etc/systemd/system/step-ca-renew-portainer.timer`):
-
-```ini
-[Unit]
-Description=Renew Portainer Certificate Timer
-
-[Timer]
-OnCalendar=*-*-* 04:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-Enable timer:
+The container has to restart: it mounts the certificate files one by one, and after a
+renewal `nginx -s reload` would load the old ones again.
 
 ```bash
 sudo systemctl daemon-reload
@@ -246,11 +223,16 @@ Export certificate expiry to Prometheus:
 sudo tee /etc/systemd/system/step-ca-exporter-portainer.service << 'EOF'
 [Unit]
 Description=step-ca Portainer Certificate Exporter
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 Environment="SERVICE_NAME=portainer"
 Environment="OUTPUT_FILE=/var/lib/node_exporter/textfile_collector/step_ca_portainer.prom"
+# Leave these two out in exactly one exporter unit per host (monitoring/README.md)
+Environment="EXPORT_CA_METRICS=false"
+Environment="EXPORT_CONTAINER_METRIC=false"
+TimeoutStartSec=60
 ExecStart=/usr/local/bin/cert-exporter.sh
 User=root
 EOF
@@ -318,7 +300,7 @@ services:
       - portainer-net
 
   portainer:
-    image: portainer/portainer-ce:latest
+    image: portainer/portainer-ce:2.45.6
     container_name: portainer
     restart: unless-stopped
     volumes:
@@ -344,17 +326,22 @@ services:
 ### Portainer Data Backup
 
 ```bash
-# Backup Portainer data (database, configs)
-docker run --rm \
-    -v portainer_data:/data \
-    -v $(pwd):/backup \
-    alpine tar czf /backup/portainer-data-backup.tar.gz /data
+# Backup Portainer data (database, configs). --volumes-from takes the volume from the
+# container: Compose prefixes volume names, and docker run -v creates a new, empty volume
+# for a name that does not exist.
+docker compose stop portainer
+docker run --rm --volumes-from portainer -v "$(pwd)":/backup \
+    alpine sh -c 'umask 077 && tar czf /backup/portainer-data-backup.tar.gz /data'
+docker compose start portainer
+
+# Check: the archive must list portainer.db
+sudo tar tzf portainer-data-backup.tar.gz
 
 # Restore
-docker run --rm \
-    -v portainer_data:/data \
-    -v $(pwd):/backup \
+docker compose stop portainer
+docker run --rm --volumes-from portainer -v "$(pwd)":/backup \
     alpine tar xzf /backup/portainer-data-backup.tar.gz -C /
+docker compose start portainer
 ```
 
 ---
@@ -407,9 +394,9 @@ docker compose logs nginx | grep -i websocket
 
 ### Portainer Shows Old TLS Certificate
 
-**Cause**: nginx cached old certificate.
+**Cause**: The container still has the certificate files it was started with.
 
-**Fix**: Reload nginx after certificate renewal:
+**Fix**: Restart nginx after certificate renewal (a reload inside the container is not enough):
 
 ```bash
 docker compose restart nginx

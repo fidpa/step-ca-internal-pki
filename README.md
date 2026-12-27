@@ -1,6 +1,6 @@
 # step-ca Internal PKI
 
-![Version](https://img.shields.io/badge/version-1.3.9-blue)
+![Version](https://img.shields.io/badge/version-1.4.0-blue)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey?logo=linux)
 ![Bash](https://img.shields.io/badge/Bash-4.0%2B-blue?logo=gnu-bash)
@@ -27,10 +27,10 @@ timers, monitoring and client trust distribution intact.
 - **Offline signing workflow** - Intermediate key and CSR on the server, signature on the air-gapped machine, transport over USB
 - **Auto-renewal** - systemd timers, renewal below 30 days left (`RENEWAL_THRESHOLD`), `--force` to re-issue with new SANs
 - **Failure notifications** - `OnFailure=` hook template: a silently failing nightly renewal reaches you instead of surfacing as a browser warning weeks later
-- **Prometheus monitoring** - certificate expiry metrics plus alert rules at 30, 7 and 1 day
+- **Prometheus monitoring** - certificate expiry metrics plus alert rules at 25, 7 and 1 day, the first one after about five failed renewals
 - **Service integration** - working examples for Vaultwarden, Nextcloud, Portainer and a generic nginx proxy
 - **Client trust** - Root CA installation for macOS, Linux and Windows ([`docs/CLIENT_TRUST.md`](docs/CLIENT_TRUST.md))
-- **Atomic deployment** - certificates are written as `.new` files, verified, then moved into place; `flock` serialises concurrent renewals
+- **Safe deployment** - certificate, key and fullchain are written as `.new` files, compared with their source, then moved into place; a full disk, a failing reload or an interrupted run leaves the previous set, or the next run repairs it. `flock` serialises concurrent renewals
 - **NTP monitoring** - time sync validation, because a skewed clock invalidates every certificate
 - **Coexistence patterns** - documented integration with acme-dns, Tailscale/WireGuard MagicDNS and Active Directory DNS ([`docs/COEXISTENCE.md`](docs/COEXISTENCE.md))
 - **Experimental: CRL support** - see [Known Limitations](#known-limitations)
@@ -60,7 +60,7 @@ cd step-ca-internal-pki
 ```
 
 The full walkthrough is [docs/SETUP.md](docs/SETUP.md); the steps below are the
-short form.
+short form with the scripts. They are complete except for `ca.json` (step 4).
 
 ### Prerequisites
 
@@ -86,16 +86,22 @@ short form.
 CA_NAME="My Internal Root CA 2026" ./scripts/create-root-ca.sh
 
 # Output: ~/.ca-creation-YYYYMMDD-HHMMSS/
-#   - root_ca.crt           -> copy to production server
-#   - root_ca.key.gpg       -> keep on USB stick in safe (3-2-1 rule)
+#   - root_ca.crt           -> transport USB stick, goes to the production server
+#   - root_ca.key.gpg       -> key USB stick, stays offline in a safe (3-2-1 rule)
 #   - checksums.sha256
 ```
 
-Defaults: ECDSA, 10 years validity (`CA_VALIDITY_HOURS=87600`).
+Defaults: ECDSA, 10 years validity (`CA_VALIDITY_HOURS=87600`). Use two USB sticks:
+the one that travels to the server must not carry the key.
 
 ### 2. Generate Intermediate CSR (on the production server)
 
 ```bash
+# Directories of step-ca, then the Root certificate from the transport stick
+sudo install -d -o 1000 -g 1000 -m 755 /opt/step-ca /opt/step-ca/certs
+sudo install -d -o 1000 -g 1000 -m 700 /opt/step-ca/{secrets,config,db}
+sudo install -o 1000 -g 1000 -m 644 root_ca.crt /opt/step-ca/certs/
+
 INTERMEDIATE_CN="My Internal Intermediate CA 2026" \
 INTERMEDIATE_O="My Org" \
 INTERMEDIATE_C="DE" \
@@ -109,10 +115,11 @@ INTERMEDIATE_C="DE" \
 ### 3. Sign the Intermediate (back on the air-gapped machine)
 
 ```bash
-# Insert USB with root_ca.crt, root_ca.key.gpg, intermediate_ca.csr
-USB_MOUNT="/Volumes/USB" ./scripts/sign-intermediate-ca.sh
+# Transport stick (USB_MOUNT) with root_ca.crt and intermediate_ca.csr,
+# key stick (ROOT_KEY_DIR) with root_ca.key.gpg
+USB_MOUNT="/Volumes/Transport" ROOT_KEY_DIR="/Volumes/RootKey" ./scripts/sign-intermediate-ca.sh
 
-# Written back to the USB stick:
+# Written back to the transport stick:
 #   intermediate_ca.crt            -> transport to production server
 #   intermediate-checksums.sha256
 ```
@@ -146,18 +153,24 @@ cp examples/cert-request-template.sh /tmp/myservice-cert-request.sh
 
 sudo /tmp/myservice-cert-request.sh
 # Output: /etc/ssl/step-ca/myservice.{crt,key} + myservice-fullchain.crt
+#         + myservice.{san,ext}, which the renewal reads
 ```
 
-Certificates are valid for 90 days (`CERT_VALIDITY_DAYS` in the template).
+Certificates are valid for 90 days (`CERT_VALIDITY_DAYS` in the template). Renewed
+certificates keep the lifetime, SANs and extensions they were issued with.
 
 ### 6. Configure auto-renewal
 
 ```bash
-# Naming convention: step-ca-renew-<service>
-cp systemd/step-ca-renew.service.template /etc/systemd/system/step-ca-renew-myservice.service
-cp systemd/step-ca-renew.timer.template /etc/systemd/system/step-ca-renew-myservice.timer
+sudo install -m 755 renewal/renew-service-cert.sh /usr/local/bin/
 
-# Set SERVICE_NAME and SERVICE_RELOAD_CMD in the service file
+# Naming convention: step-ca-renew-<service>
+sudo cp systemd/step-ca-renew.service.template /etc/systemd/system/step-ca-renew-myservice.service
+sudo cp systemd/step-ca-renew.timer.template /etc/systemd/system/step-ca-renew-myservice.timer
+sudo cp systemd/step-ca-failure-notify@.service.template /etc/systemd/system/step-ca-failure-notify@.service
+
+# Set SERVICE_NAME and SERVICE_RELOAD_CMD in the service file, and the command that
+# reaches you (webhook, mail, ntfy) in step-ca-failure-notify@.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now step-ca-renew-myservice.timer
 ```
@@ -165,8 +178,7 @@ sudo systemctl enable --now step-ca-renew-myservice.timer
 ### 7. Set up monitoring (optional)
 
 ```bash
-cp monitoring/cert-exporter.sh /usr/local/bin/
-chmod +x /usr/local/bin/cert-exporter.sh
+sudo install -m 755 monitoring/cert-exporter.sh /usr/local/bin/
 # Wire it into the Prometheus textfile collector: see monitoring/README.md
 ```
 
@@ -200,10 +212,14 @@ Service certificates (auto-renewed)
 
 The Root CA key is generated on an air-gapped machine, GPG-encrypted, and never
 copied to the server; `create-root-ca.sh` refuses to run while the machine has
-network. What lives in production is the Intermediate key, and that changes what a
-break-in costs: if the Intermediate is compromised, you re-issue the Intermediate and
-the service certificates, while every client keeps trusting the same Root. If the Root
-were online and fell, every client would have to install a new trust anchor by hand.
+network. What lives in production is the Intermediate key. If you lose it or its
+certificate expires, you sign a new one, and every client keeps trusting the same Root.
+
+A stolen Intermediate key is a different matter. A new Intermediate restores your own
+operation, but there is no working revocation here: clients go on trusting the old
+Intermediate until it expires, up to five years, and the thief can issue certificates
+for any name. Only replacing the Root on every client ends that. What the offline Root
+buys in that case is a thief who cannot sign further Intermediates.
 
 Two tiers are also what PCI DSS, SOC 2 and ISO 27001 audits expect of an internal CA.
 That is a statement about the architecture, not a certification of this repository:
@@ -218,7 +234,8 @@ alternatives, including why three tiers are not worth it here.
 1. **Air-gapped machine**: a spare laptop or Raspberry Pi with radios off and cable unplugged. The script checks by probing 8.8.8.8, 1.1.1.1 and an HTTPS endpoint before it touches a key.
 2. **Encrypted at rest**: the private key leaves the script only as `root_ca.key.gpg` (symmetric GPG), and the plaintext key is wiped with `shred`, `gshred` or `rm -P`.
 3. **Multiple backups**: 3-2-1 rule, three copies on two media types with one offsite ([docs/BACKUP.md](docs/BACKUP.md)).
-4. **Physical security**: the USB stick belongs in a safe, not in a drawer.
+4. **Two USB sticks**: one holds the key and stays offline, the other carries certificates and CSR to the server and back. `sign-intermediate-ca.sh` warns if it finds the key on the transport stick.
+5. **Physical security**: the key stick belongs in a safe, not in a drawer.
 
 ## Repository Structure
 
@@ -264,9 +281,10 @@ step-ca-internal-pki/
 |   |-- README.md         # Timer setup + ReadWritePaths hardening
 |   |-- step-ca-renew.service.template
 |   |-- step-ca-renew.timer.template
-|   |-- step-ca-renew-failure-notify.service.template  # OnFailure hook
+|   |-- step-ca-failure-notify@.service.template  # OnFailure hook
 |   |-- check-time-sync.service
 |   `-- check-time-sync.timer
+|-- tests/                # Test suite, runs in throwaway containers (tests/run.sh)
 |-- CONTRIBUTING.md       # Contribution guidelines
 |-- CODE_OF_CONDUCT.md    # Community standards
 |-- SECURITY.md           # Security policy
@@ -354,10 +372,10 @@ MagicDNS and AD DNS.
 
 - **Offline Root CA** - air-gapped creation, GPG-encrypted at rest, plaintext key wiped
 - **90-day certificates** - short lifetimes are the mitigation for missing revocation, not a bonus
-- **Renewal at 30 days left** - with an `OnFailure=` hook, so failures are noticed
-- **Hardened units** - `ProtectSystem=strict`, `NoNewPrivileges`, `ReadWritePaths` scoped to the cert directory
-- **Container hardening** - `read_only: true`, non-root user 1000:1000, read-only config and secret mounts
-- **Monitoring** - Prometheus alerts at 30, 7 and 1 day for service certs, 90 days for the Intermediate, 365 for the Root
+- **Renewal at 30 days left** - with an `OnFailure=` hook that calls your notification command once you have set one
+- **Hardened units** - `ProtectSystem=strict`, `NoNewPrivileges`; the renewal can write to `/etc/ssl/step-ca` and `/opt/step-ca/certs` only
+- **Container hardening** - `read_only: true`, non-root user 1000:1000, read-only config and secret mounts, port published on 127.0.0.1 unless you change it
+- **Monitoring** - Prometheus alerts at 25, 7 and 1 day for service certs, 90 days for the Intermediate, 365 for the Root
 
 Where these guarantees end is documented: [Known Limitations](#known-limitations)
 for revocation, [SECURITY.md](SECURITY.md) for the reporting process.
@@ -371,14 +389,14 @@ expired and no renewal has needed a manual step, which is a statement about two
 machines with daily timers, not a benchmark.
 
 The number worth knowing is 90 and 30: certificates live 90 days, renewal starts at
-30 days left. That leaves a 60-day window in which a broken renewal can be noticed
-and fixed before anything expires, and the `OnFailure=` hook exists so the window is
-actually used.
+30 days left. The first attempt that can fail is the one at 30 days, so a broken
+renewal has to be noticed and fixed within 30 days, and the `OnFailure=` hook exists so
+that window is actually used.
 
 ## Contributing
 
-Test changes locally, keep the existing script conventions (SPDX headers, inline
-logging, `set -euo pipefail`), update the affected documentation in the same commit,
+Run `tests/run.sh`, keep the existing script conventions (SPDX headers, inline
+logging, `set -uo pipefail` with explicit error checks), update the affected documentation in the same commit,
 and describe what you changed in the pull request. Details in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -418,4 +436,4 @@ lightweight open-source Certificate Authority.
 
 ---
 
-**Production-tested since December 2025** | v1.3.9 (August 2026) | 8 scripts | 7 core docs + 12 READMEs
+**Production-tested since December 2025** | v1.4.0 (December 2026) | 8 scripts | 7 core docs + 12 READMEs

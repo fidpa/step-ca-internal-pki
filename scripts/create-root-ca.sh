@@ -1,4 +1,8 @@
 #!/bin/bash
+# Copyright (c) 2026 Marc Allgeier (fidpa)
+# SPDX-License-Identifier: MIT
+# https://github.com/fidpa/step-ca-internal-pki
+#
 # ==============================================================================
 # create-root-ca.sh - Offline Root CA Creation for step-ca PKI
 # ==============================================================================
@@ -13,8 +17,12 @@
 # Configuration via environment variables (defaults shown):
 #   CA_NAME            "HomeLab Root CA"
 #   CA_VALIDITY_HOURS  87600    (10 years)
-#   CA_KEY_TYPE        EC
+#   CA_KEY_TYPE        EC       (or RSA: 4096 bits, CA_CURVE does not apply)
 #   CA_CURVE           P-384
+#
+# Exit codes: 0 done, 1 failed or refused, 130/143 interrupted.
+# The unencrypted key is wiped in every case. If wiping fails, the script says so
+# and names the file.
 #
 # Example:
 #   CA_NAME="My Internal Root CA 2026" ./create-root-ca.sh
@@ -30,7 +38,17 @@ readonly VALIDITY_HOURS="${CA_VALIDITY_HOURS:-87600}"  # 10 years
 readonly KEY_TYPE="${CA_KEY_TYPE:-EC}"
 readonly CURVE="${CA_CURVE:-P-384}"
 
-readonly WORK_DIR="${HOME}/.ca-creation-$(date +%Y%m%d-%H%M%S)"
+# step rejects --curve together with RSA
+if [[ "${KEY_TYPE}" == "RSA" ]]; then
+    readonly KEY_OPTIONS=(--kty RSA --size 4096)
+    readonly ALGORITHM="RSA 4096"
+else
+    readonly KEY_OPTIONS=(--kty "${KEY_TYPE}" --curve "${CURVE}")
+    readonly ALGORITHM="${KEY_TYPE} ${CURVE}"
+fi
+
+WORK_DIR="${HOME}/.ca-creation-$(date +%Y%m%d-%H%M%S)"
+readonly WORK_DIR
 readonly LOG_FILE="${WORK_DIR}/creation.log"
 
 readonly ROOT_CRT="root_ca.crt"
@@ -68,29 +86,69 @@ die()     { error "$*"; exit 1; }
 
 cleanup() {
     local exit_code=$?
+    trap - EXIT
     if [[ -f "${WORK_DIR}/${ROOT_KEY}" ]]; then
         warn "Cleaning up unencrypted private key..."
-        secure_delete "${WORK_DIR}/${ROOT_KEY}"
+        if secure_delete "${WORK_DIR}/${ROOT_KEY}"; then
+            success "Unencrypted key securely deleted"
+        else
+            error "UNENCRYPTED ROOT KEY STILL ON DISK: ${WORK_DIR}/${ROOT_KEY} — wipe it by hand!"
+            [[ ${exit_code} -ne 0 ]] || exit_code=1
+        fi
     fi
     if [[ ${exit_code} -ne 0 ]]; then
         error "Script failed! Check ${LOG_FILE} for details."
     fi
-    exit ${exit_code}
+    exit "${exit_code}"
 }
 
 # Cross-platform secure delete (Linux: shred / macOS: gshred (coreutils) / fallback: rm -P)
+# Overwrites and removes the file. Fails if the tool fails or the file is still there.
 secure_delete() {
     local file="$1"
     [[ ! -f "${file}" ]] && return 0
 
     if command -v shred &> /dev/null; then
-        shred -vfz -n 10 "${file}" 2>&1 | tee -a "${LOG_FILE}"
+        shred -vfzu -n 10 "${file}" 2>&1 | tee -a "${LOG_FILE}" || return 1
     elif command -v gshred &> /dev/null; then
-        gshred -vfz -n 10 "${file}" 2>&1 | tee -a "${LOG_FILE}"
+        gshred -vfzu -n 10 "${file}" 2>&1 | tee -a "${LOG_FILE}" || return 1
     else
         warn "Using rm -P (3-pass) — install coreutils for stronger shred"
-        rm -Pv "${file}" 2>&1 | tee -a "${LOG_FILE}"
+        rm -Pv "${file}" 2>&1 | tee -a "${LOG_FILE}" || return 1
     fi
+    [[ ! -e "${file}" ]]
+}
+
+sha256_checksum() {
+    if command -v sha256sum &> /dev/null; then
+        sha256sum "$@"
+    else
+        shasum -a 256 "$@"   # macOS fallback
+    fi
+}
+
+# Returns 0 if any network is reachable, 1 if none is, 2 if nothing could check it.
+# The last probe needs no tool beyond bash and timeout, for systems without ping and curl.
+network_reachable() {
+    local checked=false host
+    if command -v ping &> /dev/null; then
+        checked=true
+        for host in 8.8.8.8 1.1.1.1; do
+            ping -c 1 -W 2 "${host}" &> /dev/null && return 0
+        done
+    fi
+    if command -v curl &> /dev/null; then
+        checked=true
+        curl -s --connect-timeout 2 https://example.com &> /dev/null && return 0
+    fi
+    if command -v timeout &> /dev/null; then
+        checked=true
+        for host in 8.8.8.8 1.1.1.1; do
+            timeout 2 bash -c ": < /dev/tcp/${host}/443" &> /dev/null && return 0
+        done
+    fi
+    [[ "${checked}" == "true" ]] && return 1
+    return 2
 }
 
 # ------------------------------------------------------------------------------
@@ -117,13 +175,13 @@ preflight_checks() {
     warn "CRITICAL: Verifying air-gap (network MUST be DISABLED)"
     echo ""
 
-    local network_ok=false
-    if ping -c 1 -W 2 8.8.8.8 &> /dev/null; then network_ok=true
-    elif ping -c 1 -W 2 1.1.1.1 &> /dev/null; then network_ok=true
-    elif curl -s --connect-timeout 2 https://example.com &> /dev/null; then network_ok=true
-    fi
+    local network_status=0
+    network_reachable || network_status=$?
 
-    if [[ "${network_ok}" == "true" ]]; then
+    if [[ ${network_status} -eq 2 ]]; then
+        die "Cannot verify the air-gap: none of ping, curl and timeout is installed."
+    fi
+    if [[ ${network_status} -eq 0 ]]; then
         echo ""
         error "╔══════════════════════════════════════════════════════════════════╗"
         error "║  NETWORK DETECTED! This machine is NOT air-gapped.               ║"
@@ -137,7 +195,7 @@ preflight_checks() {
 
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "  CA Name:      ${CA_NAME}"
-    echo "  Algorithm:    ${KEY_TYPE} ${CURVE}"
+    echo "  Algorithm:    ${ALGORITHM}"
     echo "  Validity:     ${VALIDITY_HOURS}h"
     echo "  Work Dir:     ${WORK_DIR}"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -163,7 +221,7 @@ setup_work_directory() {
 
 create_root_ca() {
     echo ""
-    info "Step 1/4: Creating Root CA Certificate (${KEY_TYPE} ${CURVE}, ${VALIDITY_HOURS}h)"
+    info "Step 1/4: Creating Root CA Certificate (${ALGORITHM}, ${VALIDITY_HOURS}h)"
     echo "────────────────────────────────────────────────────────────────────"
 
     export GPG_AGENT_INFO=""
@@ -175,8 +233,7 @@ create_root_ca() {
         "${WORK_DIR}/${ROOT_CRT}" \
         "${WORK_DIR}/${ROOT_KEY}" \
         --profile root-ca \
-        --kty "${KEY_TYPE}" \
-        --curve "${CURVE}" \
+        "${KEY_OPTIONS[@]}" \
         --not-after "${VALIDITY_HOURS}h" \
         --no-password \
         --insecure \
@@ -218,7 +275,7 @@ wipe_unencrypted_key() {
     echo ""
     info "Step 3/4: Securely wiping unencrypted private key"
     echo "────────────────────────────────────────────────────────────────────"
-    secure_delete "${WORK_DIR}/${ROOT_KEY}"
+    secure_delete "${WORK_DIR}/${ROOT_KEY}" || die "Wiping the unencrypted key FAILED!"
     success "Unencrypted key securely deleted"
 }
 
@@ -237,7 +294,7 @@ verify_and_finalize() {
 
     echo ""
     info "Creating SHA256 checksums..."
-    (cd "${WORK_DIR}" && sha256sum "${ROOT_CRT}" "${ROOT_KEY_GPG}" > "${CHECKSUMS}") \
+    (cd "${WORK_DIR}" && sha256_checksum "${ROOT_CRT}" "${ROOT_KEY_GPG}" > "${CHECKSUMS}") \
         || die "Failed to create checksums"
     success "Checksums: ${CHECKSUMS}"
     cat "${WORK_DIR}/${CHECKSUMS}"
@@ -257,20 +314,24 @@ print_summary() {
     echo "📋 NEXT STEPS:"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
-    echo "1. Copy files to USB drive (3-2-1 backup rule):"
-    echo "   cp ${WORK_DIR}/${ROOT_CRT}     /path/to/usb/"
-    echo "   cp ${WORK_DIR}/${ROOT_KEY_GPG} /path/to/usb/"
-    echo "   cp ${WORK_DIR}/${CHECKSUMS}    /path/to/usb/"
+    echo "Use TWO USB drives: one for the key, one for transport. The key drive"
+    echo "never goes into your CA host or any other networked machine."
     echo ""
-    echo "2. Verify checksums on USB:"
-    echo "   cd /path/to/usb && sha256sum -c ${CHECKSUMS}    # Linux"
-    echo "   cd /path/to/usb && shasum -a 256 -c ${CHECKSUMS} # macOS"
+    echo "1. KEY drive (stays offline: safe + redundant copy, 3-2-1 backup rule):"
+    echo "   cp ${WORK_DIR}/${ROOT_CRT}     /path/to/key-usb/"
+    echo "   cp ${WORK_DIR}/${ROOT_KEY_GPG} /path/to/key-usb/"
+    echo "   cp ${WORK_DIR}/${CHECKSUMS}    /path/to/key-usb/"
     echo ""
-    echo "3. Transport USB physically to your CA host"
+    echo "2. Verify checksums on the key drive:"
+    echo "   cd /path/to/key-usb && sha256sum -c ${CHECKSUMS}    # Linux"
+    echo "   cd /path/to/key-usb && shasum -a 256 -c ${CHECKSUMS} # macOS"
     echo ""
-    echo "4. Install Root cert to /opt/step-ca/certs/root_ca.crt"
-    echo "5. KEEP the encrypted key on offline USB (Tresor/safe + redundant copy)"
-    echo "6. Store passphrase in password manager — SEPARATE from USB"
+    echo "3. TRANSPORT drive (public certificate only):"
+    echo "   cp ${WORK_DIR}/${ROOT_CRT}     /path/to/transport-usb/"
+    echo ""
+    echo "4. Bring the transport drive to your CA host and install the Root cert"
+    echo "   to /opt/step-ca/certs/root_ca.crt"
+    echo "5. Store passphrase in password manager — SEPARATE from the key drive"
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     warn "Keep this machine OFFLINE until files are safely copied!"
@@ -281,7 +342,9 @@ print_summary() {
 
 # ------------------------------------------------------------------------------
 main() {
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     preflight_checks
     setup_work_directory
     create_root_ca

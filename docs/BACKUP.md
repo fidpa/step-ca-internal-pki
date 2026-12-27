@@ -26,7 +26,7 @@ How the PKI gets backed up along the **3-2-1 rule**, and how it comes back.
 
 | Scenario | Command | Time |
 |----------|---------|------|
-| **Intermediate CA Loss** | `tar xzf /opt/backups/step-ca/latest.tar.gz -C /opt/step-ca && docker restart step-ca` | 10 min |
+| **Intermediate CA Loss** | `sudo tar xzpf /opt/backups/step-ca/latest.tar.gz -C /opt/step-ca && docker restart step-ca` | 10 min |
 | **Database Corruption** | `rm -rf /opt/step-ca/db/* && tar xzf backup.tar.gz -C /opt/step-ca db/` | 5 min |
 | **Root CA Recovery** | `gpg --decrypt root_ca_key.pem.gpg > root_ca_key.pem` | 2 min |
 
@@ -147,13 +147,15 @@ sudo mkfs.exfat -L "PKI-BACKUP" /dev/sdX1   # ⚠ Label max 11 chars (exFAT limi
 # Base64 first: qrencode takes text, and a raw GPG blob is binary.
 base64 < root_ca_key.pem.gpg > paper-backup.txt
 
-# One QR code holds ~2.9 KB, so split. A GPG-wrapped EC key needs one or two parts.
+# One QR code holds ~2.9 KB, so split. A GPG-wrapped EC key needs one or two parts:
+# qr-part-aa.png, qr-part-ab.png, ... Number the printouts in this order.
 split -b 1000 paper-backup.txt qr-part-
-for f in qr-part-*; do qrencode -o "$f.png" -r "$f"; done
+for f in qr-part-??; do qrencode -o "$f.png" -r "$f"; done
 
 # Alternative: print the base64 text itself (no scanner needed to restore)
-# Restore: cat the parts back together, then `base64 -d > root_ca_key.pem.gpg`
 ```
+
+How to get the key back is in [Scenario 2](#scenario-2-root-ca-loss-disaster).
 
 Verify the restore path on a scratch copy **before** the paper goes into the safe.
 A paper backup nobody has ever read back is a photograph of a backup.
@@ -190,15 +192,20 @@ BACKUP_DIR="/opt/backups/step-ca"
 STEP_CA_HOME="/opt/step-ca"
 DATE=$(date +%Y%m%d_%H%M%S)
 RETENTION_DAYS=30
+NAME="step-ca-backup-$DATE"
 
-# Create backup directory
+# The archive contains the Intermediate CA key: nobody but root may read it
+umask 077
 mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
 
 # Stop step-ca briefly (optional, for consistency)
 # docker stop step-ca
 
-# Backup critical files
-tar czf "$BACKUP_DIR/step-ca-backup-$DATE.tar.gz" \
+# Backup critical files. The archive gets its name once it is complete.
+PARTIAL="$BACKUP_DIR/$NAME.partial"
+trap 'rm -f "$PARTIAL"' EXIT
+tar czf "$PARTIAL" \
     -C "$STEP_CA_HOME" \
     secrets/ \
     config/ \
@@ -208,15 +215,27 @@ tar czf "$BACKUP_DIR/step-ca-backup-$DATE.tar.gz" \
 # Restart step-ca
 # docker start step-ca
 
+# A backup without the key is none
+tar tzf "$PARTIAL" secrets/intermediate_ca_key > /dev/null
+mv "$PARTIAL" "$BACKUP_DIR/$NAME.tar.gz"
+ln -sfn "$NAME.tar.gz" "$BACKUP_DIR/latest.tar.gz"
+
 # Calculate checksum
-sha256sum "$BACKUP_DIR/step-ca-backup-$DATE.tar.gz" > \
-    "$BACKUP_DIR/step-ca-backup-$DATE.sha256"
+(cd "$BACKUP_DIR" && sha256sum "$NAME.tar.gz" > "$NAME.sha256")
 
 # Remove old backups
 find "$BACKUP_DIR" -name "step-ca-backup-*.tar.gz" -mtime +$RETENTION_DAYS -delete
 find "$BACKUP_DIR" -name "step-ca-backup-*.sha256" -mtime +$RETENTION_DAYS -delete
 
-echo "[$(date)] step-ca backup completed: $BACKUP_DIR/step-ca-backup-$DATE.tar.gz"
+echo "[$(date)] step-ca backup completed: $BACKUP_DIR/$NAME.tar.gz"
+```
+
+Backups that an older version of this script has written are readable for every user of
+the machine. Close them, here and on the offsite host:
+
+```bash
+sudo chmod 700 /opt/backups/step-ca
+sudo find /opt/backups/step-ca -type f -exec chmod 600 {} +
 ```
 
 #### systemd Timer
@@ -227,10 +246,13 @@ Create `/etc/systemd/system/step-ca-backup.service`:
 [Unit]
 Description=step-ca Daily Backup
 After=docker.service
+# Notification on failure, see systemd/README.md
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/backup-step-ca.sh
+TimeoutStartSec=30min
 User=root
 ```
 
@@ -267,11 +289,25 @@ set -euo pipefail
 LOCAL_BACKUP="/opt/backups/step-ca"
 REMOTE_HOST="backup.example.com"
 REMOTE_PATH="/backups/step-ca"
+REMOTE_RETENTION_DAYS=90
 
-# Sync to remote (SSH key-based auth)
-rsync -avz --delete-after \
+# Without a fresh local backup there is nothing to sync, and nothing may be deleted
+# on the other side: an empty directory here can mean a disk that is not mounted.
+RECENT=$(find "$LOCAL_BACKUP" -name "step-ca-backup-*.tar.gz" -size +0 -mtime -2 -print -quit)
+if [[ -z "$RECENT" ]]; then
+    echo "[$(date)] No backup from the last two days in $LOCAL_BACKUP, offsite copies left alone" >&2
+    exit 1
+fi
+
+# Sync to remote (SSH key-based auth). It only adds files: neither deletions nor
+# changes to an existing archive reach the offsite copy.
+rsync -avz --ignore-existing --chmod=D700,F600 --timeout=300 \
+    --include="step-ca-backup-*" --exclude="*" \
     "$LOCAL_BACKUP/" \
     "$REMOTE_HOST:$REMOTE_PATH/"
+
+# Remove old offsite backups, only now that a fresh one has arrived
+ssh "$REMOTE_HOST" "find '$REMOTE_PATH' -name 'step-ca-backup-*' -mtime +$REMOTE_RETENTION_DAYS -delete"
 
 echo "[$(date)] Offsite sync completed"
 EOF
@@ -287,10 +323,12 @@ Create `/etc/systemd/system/step-ca-offsite-sync.service`:
 [Unit]
 Description=step-ca Offsite Backup Sync
 After=step-ca-backup.service
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/rsync-step-ca-offsite.sh
+TimeoutStartSec=1h
 User=root
 ```
 
@@ -339,21 +377,19 @@ restic -r /path/to/backup/repo restore latest --target /opt/step-ca-restore
 
 **Recovery Steps**:
 
-1. **Restore from backup**:
+1. **Restore from backup** (as root, `sudo -i`):
    ```bash
    # Stop step-ca
    docker stop step-ca
 
-   # Restore latest backup
+   # Verify checksum, then restore the latest backup
    cd /opt/backups/step-ca
-   LATEST_BACKUP=$(ls -t step-ca-backup-*.tar.gz | head -1)
-   tar xzf "$LATEST_BACKUP" -C /opt/step-ca
-
-   # Verify checksum
-   sha256sum -c "${LATEST_BACKUP%.tar.gz}.sha256"
+   LATEST_BACKUP=$(readlink latest.tar.gz)
+   sha256sum -c "${LATEST_BACKUP%.tar.gz}.sha256" &&
+       tar xzpf "$LATEST_BACKUP" -C /opt/step-ca
 
    # Fix permissions
-   chown -R 1000:1000 /opt/step-ca/secrets /opt/step-ca/db
+   chown -R 1000:1000 /opt/step-ca
 
    # Restart step-ca
    docker start step-ca
@@ -364,9 +400,10 @@ restic -r /path/to/backup/repo restore latest --target /opt/step-ca-restore
    # Check health
    curl -k https://localhost:9643/health
 
-   # Test certificate issuance. There is no --dry-run flag; issue into /tmp
-   # and delete afterwards.
-   docker exec step-ca step ca certificate test.internal /tmp/test.crt /tmp/test.key
+   # Test certificate issuance the way this setup issues certificates, into a
+   # directory of its own
+   sudo STEP_CA_CERT_DIR=/tmp/step-ca-issue-test examples/cert-request-template.sh
+   sudo rm -r /tmp/step-ca-issue-test
    ```
 
 3. **Monitor services**:
@@ -385,12 +422,15 @@ restic -r /path/to/backup/repo restore latest --target /opt/step-ca-restore
 
 1. **Reconstruct Root CA key**:
    ```bash
-   # If QR code backup
-   zbarimg --raw root_ca_qr.png > root_ca_key.pem.gpg
-   gpg --decrypt root_ca_key.pem.gpg > root_ca_key.pem
+   # If QR code backup: scan or photograph the printouts as qr-part-aa.png,
+   # qr-part-ab.png, ... in their numbered order. zbarimg ends each part with a
+   # line break, which base64 ignores.
+   for f in qr-part-*.png; do zbarimg --quiet --raw "$f"; done > paper-backup.txt
 
-   # If hexdump backup
-   xxd -r root_ca_hex.txt > root_ca_key.pem.gpg
+   # If printed base64 text: type or OCR it into paper-backup.txt
+
+   # The paper holds base64, gpg wants the decoded file
+   base64 -d paper-backup.txt > root_ca_key.pem.gpg
    gpg --decrypt root_ca_key.pem.gpg > root_ca_key.pem
    ```
 
@@ -439,8 +479,8 @@ restic -r /path/to/backup/repo restore latest --target /opt/step-ca-restore
 2. **Fetch the CRL** (only meaningful if certificates were issued through the CA
    API; the OpenSSL workflow of this repository puts nothing in the database):
    ```bash
-   # There is no `step ca crl` subcommand. step-ca serves the CRL over HTTP,
-   # on the API port 9643, not on 9200 (HTTP-01 challenges only).
+   # There is no `step ca crl` subcommand. step-ca serves the CRL on the API
+   # port 9643.
    curl -k https://localhost:9643/1.0/crl | openssl crl -inform DER -text -noout
    ```
 
@@ -457,36 +497,33 @@ restic -r /path/to/backup/repo restore latest --target /opt/step-ca-restore
 
 **Purpose**: Verify backups are actually restorable (many backups fail at restore time).
 
-**Procedure**:
+**Procedure** (as root, `sudo -i`, in a clone of this repository):
 
-1. **Create test environment**:
+1. **Restore backup into a test directory**, before anything starts:
    ```bash
-   # Spin up test step-ca container
-   # Same tag as production (config/step-ca-stack.yml), not :latest -
-   # a restore test against a different version tests the wrong thing.
-   docker run -d --name step-ca-test \
-       -v /tmp/step-ca-test:/home/step \
-       smallstep/step-ca:0.29.0
+   mkdir -m 700 /root/step-ca-test
+   tar xzpf /opt/backups/step-ca/latest.tar.gz -C /root/step-ca-test
+   chown -R 1000:1000 /root/step-ca-test/*
    ```
 
-2. **Restore backup to test environment**:
+2. **Start a second step-ca on it**, with its own name and port. The stack file is the
+   one of production, so version and health check are the same:
    ```bash
-   cd /opt/backups/step-ca
-   LATEST_BACKUP=$(ls -t step-ca-backup-*.tar.gz | head -1)
-   tar xzf "$LATEST_BACKUP" -C /tmp/step-ca-test
+   export STEP_CA_HOME=/root/step-ca-test STEP_CA_CONTAINER=step-ca-test STEP_CA_PORT=19643
+   docker compose -p step-ca-test -f config/step-ca-stack.yml up -d --wait
+   curl -k https://localhost:19643/health   # {"status":"ok"}
    ```
 
-3. **Verify restored CA works**:
+3. **Issue a certificate with the restored key**:
    ```bash
-   docker exec step-ca-test step ca health
-   docker exec step-ca-test step ca certificate test.internal test.crt test.key
+   STEP_CA_CERT_DIR=/root/step-ca-test/issued examples/cert-request-template.sh
    ```
 
 4. **Cleanup**:
    ```bash
-   docker stop step-ca-test
-   docker rm step-ca-test
-   rm -rf /tmp/step-ca-test
+   docker compose -p step-ca-test -f config/step-ca-stack.yml down
+   rm -r /root/step-ca-test
+   unset STEP_CA_HOME STEP_CA_CONTAINER STEP_CA_PORT
    ```
 
 5. **Document results**:
@@ -591,7 +628,7 @@ collector is yours to add:
 **Log Monitoring**:
 ```bash
 # Check recent backup success
-journalctl -u step-ca-backup.service --since "24 hours ago" | grep -i success
+journalctl -u step-ca-backup.service --since "24 hours ago" | grep "backup completed"
 ```
 
 ---

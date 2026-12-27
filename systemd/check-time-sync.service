@@ -4,7 +4,8 @@
 # Purpose: Validate system clock synchronization for PKI operations
 # Run via: systemd timer (check-time-sync.timer)
 #
-# Installation:
+# Installation (from this directory):
+#   sudo install -m 755 ../monitoring/check-time-sync.sh /usr/local/bin/
 #   sudo cp check-time-sync.service /etc/systemd/system/
 #   sudo cp check-time-sync.timer /etc/systemd/system/
 #   sudo systemctl daemon-reload
@@ -14,10 +15,13 @@
 Description=step-ca NTP Time Synchronization Check
 Documentation=https://github.com/fidpa/step-ca-internal-pki
 After=network-online.target
+# See step-ca-failure-notify@.service.template
+OnFailure=step-ca-failure-notify@%N.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/check-time-sync.sh
+TimeoutStartSec=60
 
 # Security hardening
 NoNewPrivileges=yes

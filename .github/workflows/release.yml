@@ -5,18 +5,44 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   release:
     name: Create Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write  # create the release
+      actions: read    # read the result of the Lint workflow
     steps:
+      # Without --branch main the query could find a run that is not the one on main.
+      - name: Wait for a green Lint run of this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for _ in $(seq 60); do
+            result=$(gh run list --commit "$GITHUB_SHA" --branch main --workflow lint.yml \
+              --limit 1 --json conclusion --jq '.[0].conclusion // "none"') || result="query failed"
+            case "$result" in
+              success) echo "Lint is green for $GITHUB_SHA"; exit 0 ;;
+              ""|none|"query failed") echo "No result yet: '$result'"; sleep 30 ;;
+              *) echo "::error::Lint ended with '$result' for $GITHUB_SHA"; exit 1 ;;
+            esac
+          done
+          echo "::error::No green Lint run on main for $GITHUB_SHA within 30 minutes"
+          exit 1
+
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Extract changelog section
         id: changelog
@@ -56,7 +82,7 @@ jobs:
           fi
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5  # v3.1.1
         with:
           name: ${{ steps.changelog.outputs.title }}
           body_path: release-notes.md

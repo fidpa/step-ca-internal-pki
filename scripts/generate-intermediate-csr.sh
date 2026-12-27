@@ -1,4 +1,8 @@
 #!/bin/bash
+# Copyright (c) 2026 Marc Allgeier (fidpa)
+# SPDX-License-Identifier: MIT
+# https://github.com/fidpa/step-ca-internal-pki
+#
 # ==============================================================================
 # generate-intermediate-csr.sh - Generate Intermediate CA Key + CSR
 # ==============================================================================
@@ -63,11 +67,15 @@ die()     { echo -e "${RED}❌ $*${NC}" >&2; exit 1; }
 
 command -v openssl &> /dev/null || die "openssl not installed!"
 
-if [[ ! -d "${STEP_CA_DIR}/secrets" ]]; then
+# Look with sudo: the secrets directory is 700 and may belong to somebody else. For
+# an unprivileged [[ -f ]], a key it is not allowed to see is a key that does not exist.
+sudo -v || die "sudo is required."
+
+if ! sudo test -d "${STEP_CA_DIR}/secrets"; then
     die "step-ca secrets directory missing: ${STEP_CA_DIR}/secrets (run setup first)"
 fi
 
-if [[ -f "${KEY_PATH}" ]]; then
+if sudo test -e "${KEY_PATH}"; then
     warn "Intermediate key already exists at ${KEY_PATH}"
     read -rp "Overwrite? This will INVALIDATE any existing signed Intermediate cert! [y/N] " confirm
     [[ "${confirm,,}" == "y" ]] || die "Aborted."
@@ -87,23 +95,41 @@ echo "  CSR:      ${CSR_PATH}"
 echo ""
 read -rp "Press ENTER to continue or Ctrl+C to abort..."
 
+# Key and CSR belong together. Both are created under temporary names, and the
+# existing key is replaced last, once the matching CSR is in place.
+readonly KEY_NEW="${KEY_PATH}.new"
+CSR_NEW=$(mktemp "${CSR_PATH}.XXXXXX")
+readonly CSR_NEW
+
+cleanup() {
+    rm -f "${CSR_NEW}"
+    sudo rm -f "${KEY_NEW}"
+}
+trap cleanup EXIT
+
 info "Generating ECDSA P-256 private key..."
-sudo openssl ecparam -genkey -name prime256v1 -noout -out "${KEY_PATH}"
-sudo chmod 600 "${KEY_PATH}"
-sudo chown "${CONTAINER_UID}:${CONTAINER_GID}" "${KEY_PATH}"
-info "Key created: ${KEY_PATH}"
+sudo openssl ecparam -genkey -name prime256v1 -noout -out "${KEY_NEW}"
+sudo chmod 600 "${KEY_NEW}"
+sudo chown "${CONTAINER_UID}:${CONTAINER_GID}" "${KEY_NEW}"
 
 echo ""
 info "Generating CSR..."
 # NOTE: --profile intermediate-ca in step certificate sign will inject the
 # correct extensions (basicConstraints:CA, keyUsage:keyCertSign,cRLSign),
 # so the CSR itself only carries Subject. Keeps it simple.
-sudo openssl req -new \
-    -key "${KEY_PATH}" \
-    -out "${CSR_PATH}" \
-    -subj "/C=${INTERMEDIATE_C}/O=${INTERMEDIATE_O}/CN=${INTERMEDIATE_CN}"
-sudo chmod 644 "${CSR_PATH}"
-sudo chown "$(id -u):$(id -g)" "${CSR_PATH}"
+# shellcheck disable=SC2024 # root reads the key, the calling user writes the CSR
+sudo openssl req -new -utf8 \
+    -key "${KEY_NEW}" \
+    -subj "/C=${INTERMEDIATE_C}/O=${INTERMEDIATE_O}/CN=${INTERMEDIATE_CN}" \
+    > "${CSR_NEW}"
+chmod 644 "${CSR_NEW}"
+openssl req -in "${CSR_NEW}" -verify -noout 2> /dev/null || die "Generated CSR is invalid."
+
+mv -f "${CSR_NEW}" "${CSR_PATH}" \
+    || die "Cannot replace ${CSR_PATH} (owned by another user?). The existing key is unchanged."
+sudo mv -f "${KEY_NEW}" "${KEY_PATH}" \
+    || die "Cannot install the key. ${CSR_PATH} does not match ${KEY_PATH}, do not sign it."
+info "Key created: ${KEY_PATH}"
 
 echo ""
 info "Verifying CSR..."

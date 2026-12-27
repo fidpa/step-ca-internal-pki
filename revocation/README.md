@@ -40,14 +40,24 @@ openssl ca -gencrl -out crl.pem -config openssl.cnf
 If you're using step-ca's ACME protocol or API to issue certificates:
 
 ```bash
-# Revoke by serial number
-./revoke-cert.sh --serial <SERIAL> --reason keyCompromise
+# Revocation is authorized with the password of a JWK provisioner. The ACME provisioner
+# from docs/SETUP.md cannot do that; add a JWK one to ca.json first.
+# The password file belongs to root, chmod 600.
+PW=STEP_CA_PROVISIONER_PASSWORD_FILE=/root/provisioner-password
 
 # Revoke by certificate file
-./revoke-cert.sh --cert /path/to/cert.pem --reason superseded
+sudo "$PW" ./revoke-cert.sh --cert /path/to/cert.pem --reason superseded
+
+# Revoke by serial number: decimal, or hex as `openssl x509 -serial` prints it with 0x
+sudo "$PW" ./revoke-cert.sh --serial 0x<SERIAL> --reason keyCompromise
 ```
 
+Without the password file, the script asks for the password on the terminal. It exits
+with 0 only if the CA has confirmed the revocation.
+
 ## Revocation Reasons (RFC 5280)
+
+Passed on to the CA as reason code.
 
 | Reason | Use Case |
 |--------|----------|
@@ -61,9 +71,10 @@ If you're using step-ca's ACME protocol or API to issue certificates:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `STEP_CA_HOME` | `/opt/step-ca` | step-ca installation directory |
 | `STEP_CA_CONTAINER` | `step-ca` | Docker container name |
-| `STEP_CA_CA_URL` | `https://step-ca.internal:9643` | CA URL |
+| `STEP_CA_CA_URL` | `https://localhost:9443` | CA URL as seen from inside the container |
+| `STEP_CA_PROVISIONER` | `admin` | JWK provisioner that authorizes the revocation |
+| `STEP_CA_PROVISIONER_PASSWORD_FILE` | none, asks on the terminal | File on the host with the provisioner password |
 | `CRL_ENDPOINT` | `https://localhost:9643/1.0/crl` | CRL distribution endpoint |
 
 ## See Also
